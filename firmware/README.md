@@ -1,95 +1,130 @@
 # Прошивка ESP32-S3 (PlatformIO / Arduino)
 
-Етап 4 плану: перевірка залізного рівня до роботи над протоколом та екранами.
+Етапи 4 і 5: перевірка заліза, протокол з ПК і LVGL-інтерфейс.
 
 ## Склад
 
 | Шлях | Призначення |
 | --- | --- |
-| [`platformio.ini`](platformio.ini) | дві env: `display_test`, `touch_test` |
+| [`platformio.ini`](platformio.ini) | три env: `display_test`, `touch_test`, `app` |
 | [`boards/esp32-s3-devkitc-1-n16r8.json`](boards/esp32-s3-devkitc-1-n16r8.json) | board: 16 MB QIO flash, 8 MB OPI PSRAM (штатний board описує N8 без PSRAM) |
-| [`include/lv_conf.h`](include/lv_conf.h) | конфіг LVGL 8.3 (увімкнений, порожній шаблон не працює) |
+| [`include/lv_conf.h`](include/lv_conf.h) | конфіг LVGL 8.3: пул 192 KB у PSRAM, власні шрифти |
 | [`include/LGFX_Config.hpp`](include/LGFX_Config.hpp) | ILI9488 на SPI2_HOST, XPT2046 на SPI3_HOST |
-| [`include/AppSerial.hpp`](include/AppSerial.hpp) | `Serial` (USB CDC, логи) окремо від `Serial0` (UART0/CH340) |
-| [`include/TouchCalibration.hpp`](include/TouchCalibration.hpp) | афінне перетворення тача, NVS `touchcal/cal` |
-| [`src/display_test/main.cpp`](src/display_test/main.cpp) | скетч A: кольори, інверсія, смуги, градієнт, fps |
-| [`src/touch_test/main.cpp`](src/touch_test/main.cpp) | скетч B: калібрування по 4 кутах, контроль похибки |
+| [`include/AppSerial.hpp`](include/AppSerial.hpp) | `Serial` (USB CDC, потокобезпечні логи) і `Serial0` (UART0/CH340) |
+| [`include/TouchCalibration.hpp`](include/TouchCalibration.hpp) | афінне перетворення тача, NVS `touchcal/cal`, порог 25 px |
+| [`include/AppState.hpp`](include/AppState.hpp) | спільний стан під мʼютексом (знімок для UI) |
+| [`include/SerialLink.hpp`](include/SerialLink.hpp) | протокол: задача rx (ядро 0) і tx з троттлінгом (ядро 1) |
+| [`include/Display.hpp`](include/Display.hpp) | дисплей і відкалібрований тач |
+| [`include/Ui.hpp`](include/Ui.hpp) | LVGL-інтерфейс |
+| [`src/app/`](src/app/) | реалізація AppState, SerialLink, Display, Ui |
+| [`src/main_app/main.cpp`](src/main_app/main.cpp) | прошивка: ініціалізація, WDT, моніторинг памʼяті |
+| [`src/ui/lv_font_ui_*.c`](src/ui/) | шрифти 14/20/28 з кирилицею (Verdana, bpp 4) |
+| [`src/display_test/main.cpp`](src/display_test/main.cpp) | скетч A (етап 4): кольори, інверсія, fps |
+| [`src/touch_test/main.cpp`](src/touch_test/main.cpp) | скетч B (етап 4): калібрування тача |
 
 ## Збірка
 
 ```powershell
 py -m pip install --user platformio
 cd firmware
-py -m platformio run -e display_test
-py -m platformio run -e touch_test
+py -m platformio run -e app
 ```
 
-Обидві env перевірені: збірка проходить без помилок і без попереджень LVGL.
-
-Прошивка (плата в режимі звичайного завантаження, порт CH340):
+Перевірені env: `app`, `display_test`, `touch_test` — усі збираються без помилок
+і без попереджень. Прошивка `app`: RAM 8.4 %, Flash 9.3 %.
 
 ```powershell
-py -m platformio run -e display_test -t upload
-py -m platformio run -e touch_test -t upload
+py -m platformio run -e app -t upload
 py -m platformio device monitor -b 115200
 ```
 
+Шрифти згенеровані `lv_font_conv` з `C:\Windows\Fonts\verdana.ttf`:
+
+```powershell
+npx lv_font_conv --font verdana.ttf -r "0x20-0x7F,0x400-0x4FF,0x2013-0x2014,0x2022,0x00B0,0x2116" `
+  --size 20 --bpp 4 --format lvgl --lv-include lvgl.h --lv-font-name lv_font_ui_20 -o src/ui/lv_font_ui_20.c
+```
+
+## Архітектура прошивки
+
+- Ядро 0: `proto_rx` читає `Serial0`, збирає рядки по `\n` (ліміт 2048 байт),
+  розбирає ArduinoJson і пише в `AppState` під мʼютексом.
+- Ядро 1: `proto_tx` відправляє команди з черги; гучність троттлиться до 50 мс
+  і зберігає лише останнє значення. `ui` крутить `lv_timer_handler` кожні 5 мс.
+- Arduino `loop()` лишається службовим: моніторинг памʼяті раз на 10 с.
+- Watchdog (30 с) стоїть на UI-задачі: якщо LVGL зависне, плата перезавантажиться.
+- LVGL: подвійний буфер 480x40 у внутрішній DMA-RAM, пул LVGL (192 KB) у PSRAM
+  через `LV_MEM_POOL_ALLOC ps_malloc`.
+
+## Інтерфейс
+
+Розміри підібрані під палець, а не під мишу.
+
+| Елемент | Розмір |
+| --- | --- |
+| Кнопки вкладок | 120x46 |
+| Кнопки дій System | 228x62 |
+| Mute / Mic Mute | 230x58 |
+| Кнопки медіа | 149x72 |
+| Ползунок (майстер, яскравість, програми) | смуга 26 px, повзунок ~44 px |
+
+Екрани:
+
+1. **ОГЛЯД** — CPU/GPU/RAM (смуга + відсоток, температура, частота) і панель
+   мережі (процес, IP, ping, країна, швидкості). Для `gpu.est = 1` підпис `iGPU`.
+2. **ЗВУК** — майстер-ползунок, Mute, Mic Mute, прокручуваний список програм
+   (імʼя, ползунок, кнопка M).
+3. **МЕДІА** — назва, виконавець, стан і три великі кнопки.
+4. **СИСТЕМА** — блокування, вимкнення екрана, сон і вимкнення (останні два
+   через вікно підтвердження), ползунок яскравості.
+
+Статусна строка: `PC ONLINE/OFFLINE`, профіль, лічильники `tx/rx`.
+При втраті звʼязку (3 с тишини) показується оверлей `PC OFFLINE`, UI живий.
+
+## Захист від відлуння
+
+- ESP ігнорує вхідні `vol`/`apps` протягом 700 мс після власної зміни
+  (поки палець на ползунку і трохи потому).
+- ПК надсилає `vol` не частіше 20 разів на секунду (`DeviceBridge`), ESP — не
+  частіше 50 мс і лише останнє значення.
+
 ## Апаратні припущення
 
-- Плата `esp32-s3-devkitc-1` N16R8, 16 MB flash, 8 MB octal PSRAM
-  (`board_build.arduino.memory_type = qio_opi`).
-- Дисплей ILI9488: SCLK 12, MOSI 11, MISO -1, CS 10, DC 8, RST 9, SPI2_HOST,
-  запис 40 МГц. Логічний 480x320 отримано поворотом 1 (нативна панель 320x480).
-- Тач XPT2046: CLK 16, MOSI 15, MISO 17, CS 18, INT 47, SPI3_HOST, 1 МГц,
+- Плата `esp32-s3-devkitc-1` N16R8, 16 MB flash, 8 MB octal PSRAM.
+- Дисплей ILI9488: SCLK 12, MOSI 11, MISO -1, CS 10, DC 8, RST 9, SPI2, 40 МГц,
+  поворот 1 (480x320). На перевіреному екземплярі `rgb_order = false`,
+  `invert = false`, артефактів на 40 МГц немає.
+- Тач XPT2046: CLK 16, MOSI 15, MISO 17, CS 18, INT 47, SPI3, 1 МГц,
   `bus_shared = false`.
 - GPIO 35-37 зайняті octal PSRAM і не використовуються.
-- Підсвітка на 3.3 V, тому `setBrightness` не має апаратного ефекту.
-
-## Що перевіряти
-
-### Скетч A (`display_test`)
-
-1. Заливка червоним, зеленим, синім, білим, чорним.
-   - Червоний і синій переплутані -> `cfg.rgb_order = true` у `LGFX_Config.hpp`.
-   - Чорний показується білим (усе інвертоване) -> `cfg.invert = true`.
-2. Смуги R G B Y C M W K - порядок кольорів (червоний ліворуч).
-3. Сірий градієнт - рівність без сходинок і відтінків.
-4. Крок `INVERT` вмикає інверсію і вимикає її назад, потім іде бенчмарк.
-5. Бенчмарк: fps повної заливки 480x320 при 40 МГц. ILI9488 по SPI працює
-   в 18-бітному режимі (3 байти на піксель, 460800 байт на кадр), тому
-   орієнтир - приблизно 8-12 fps. Артефакти -> перезібрати з
-   `-DLGFX_FREQ_WRITE=27000000` у `build_flags`.
-6. У лог старту виводиться розмір PSRAM. Очікується близько 8 MB;
-   `PSRAM: НЕ ЗНАЙДЕНО` означає проблему з `memory_type` або board-файлом.
-
-### Скетч B (`touch_test`)
-
-1. Перший запуск: калібрування по 4 кутах, далі контрольний прохід.
-2. Критерій приймання: максимальна похибка <= 5 px (лог і екран).
-3. Перезавантаження: калібрування береться з NVS, одразу робочий режим.
-4. Довге натискання 3 с у лівому верхньому куті - скидання калібрування.
-5. Якщо похибка більша за 5 px, скетч сам перезапускає калібрування.
-
-Перевірка портів: `Serial` (USB CDC) показує логи, `Serial0` (UART0, CH340)
-отримує один рядок `{"boot":"..."}` на старті та `{"hb":N}` раз на 5 с.
-Це підтверджує, що UART0/CH340 живий і готовий до протоколу етапу 5.
+- Підсвітка на 3.3 V, тому `setBrightness` не має апаратного ефекту;
+  яскравість у вкладці «Система» керує яскравістю монітора ПК.
 
 ## Перевірка без заліза
 
-Математика калібрування перевірена окремо на синтетичній моделі XPT2046
-(сирі 200..3800, інверсія осі Y, перекіс): похибка в кутах і всередині екрана
-0.000 px, вироджений випадок відсіюється.
-
 ```powershell
-py tools/check_touch_fit.py
+py tools/check_touch_fit.py      # афінна підгонка калібрування
+py tools/check_proto_parity.py   # рядки прошивки проти Protocol.cs
 ```
+
+`check_proto_parity.py` повторює правила `TryParseCommand`: усі 24 рядки
+прошивки проходять, 6 негативних випадків відсіюються.
+
+## Що перевіряти на залізі
+
+1. `app` стартує, у лог іде розмір PSRAM близько 8 MB і вільна внутрішня RAM.
+2. Вкладки перемикаються пальцем, кнопки натискаються без промахів.
+3. Ползунок гучності рухає звук на ПК і не смикається від відлуння.
+4. Mute/Mic Mute, кнопки медіа, блокування й вимкнення екрана працюють.
+5. Сон і вимкнення питають підтвердження (на ПК потрібен `allowPowerCommands`).
+6. Витягнути кабель: за 3 с зʼявляється `PC OFFLINE`, UI живий; після
+   повернення кабелю стан відновлюється сам.
+7. 30 хвилин роботи: `[MEM]` у лог не показує спаду `heap`/`psram`.
 
 ## Відомі обмеження
 
-- Етап 4 не містить протоколу і UI: лише перевірка заліза.
-- Написи на екрані латиницею: вбудований шрифт LovyanGFX містить лише ASCII.
-  Кирилиця буде на етапі 5 з власним шрифтом `lv_font_conv`.
-- LVGL і ArduinoJson уже в `lib_deps` для етапу 5, але скетчі етапу 4 їх не
-  використовують.
-- `cfg.invert` і `cfg.rgb_order` виставлені в `false`; фактичні значення
-  визначаються за результатами скетча A і фіксуються перед етапом 5.
+- Обкладинки треків, автопрофіль і трей — етап 6.
+- Сон і вимкнення виконуються лише при `allowPowerCommands = true` на ПК,
+  інакше ПК відповідає `err` (текст видно в лог).
+- Якщо тач не калібрований (немає запису в NVS), працює наближене
+  перетворення; для точного — прогнати `touch_test`.

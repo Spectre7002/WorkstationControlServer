@@ -1,16 +1,30 @@
 #pragma once
 
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <stdarg.h>
 
 // Розділення портів (етап 4, п. 2 плану):
 //   Serial  -> нативний USB CDC, лише логи;
-//   Serial0 -> UART0 (CH340, GPIO43 TX / GPIO44 RX), тут буде протокол з ПК.
-// У протокольний порт пишемо тільки навмисні рядки (у тестах - один probe).
+//   Serial0 -> UART0 (CH340, GPIO43 TX / GPIO44 RX), тут протокол з ПК.
+// У протокольний порт пишемо тільки навмисні рядки протоколу.
 
 static constexpr uint32_t PROTO_BAUD  = 921600;
 static constexpr int      PIN_UART0_RX = 44;
 static constexpr int      PIN_UART0_TX = 43;
+
+// USB CDC не є потокобезпечним, а лог пишуть UI-задача, serial-задача
+// і Arduino loop. Без м'ютекса рядки перемішуються.
+inline SemaphoreHandle_t& logMutex()
+{
+    static SemaphoreHandle_t mutex = nullptr;
+    if (mutex == nullptr)
+    {
+        mutex = xSemaphoreCreateMutex();
+    }
+    return mutex;
+}
 
 inline void testPortsBegin()
 {
@@ -21,7 +35,18 @@ inline void testPortsBegin()
 
 inline void logLn(const char* text)
 {
+    SemaphoreHandle_t mutex = logMutex();
+    if (mutex != nullptr)
+    {
+        xSemaphoreTake(mutex, portMAX_DELAY);
+    }
+
     Serial.println(text);
+
+    if (mutex != nullptr)
+    {
+        xSemaphoreGive(mutex);
+    }
 }
 
 inline void logf(const char* fmt, ...)
@@ -31,7 +56,19 @@ inline void logf(const char* fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+
+    SemaphoreHandle_t mutex = logMutex();
+    if (mutex != nullptr)
+    {
+        xSemaphoreTake(mutex, portMAX_DELAY);
+    }
+
     Serial.println(buf);
+
+    if (mutex != nullptr)
+    {
+        xSemaphoreGive(mutex);
+    }
 }
 
 // Перевірка PSRAM: етап 5 виділяє там буфери LVGL і обложки, тому

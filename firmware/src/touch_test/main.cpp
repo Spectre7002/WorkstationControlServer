@@ -29,7 +29,8 @@ static constexpr int32_t  TARGET_SIZE   = 26;
 static constexpr uint32_t DEBOUNCE_MS   = 60;
 static constexpr uint32_t LONGPRESS_MS  = 3000;
 static constexpr uint8_t  SAMPLES       = 5;
-static constexpr int32_t  MAX_ERR_PX    = 5;
+// Інтерфейс керується пальцем, тому 25 px достатньо (див. TouchCalibration.hpp).
+static constexpr int32_t  MAX_ERR_PX    = 25;
 static constexpr int      HEADER_H      = 34;
 
 enum State : uint8_t
