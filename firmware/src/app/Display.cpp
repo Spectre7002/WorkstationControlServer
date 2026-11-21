@@ -53,6 +53,86 @@ lgfx::LGFX_Device& lcd()
     return s_lcd;
 }
 
+// Панель ILI9488 по SPI працює ТІЛЬКИ в 18-бітному режимі: у
+// Panel_ILI948x::setColorDepth_impl будь-яка глибина при bus_spi
+// перетворюється на rgb888_3Byte. Якщо передати LVGL-буфер як uint16_t*,
+// LovyanGFX побачить збіг глибин (16 == 16) і виставить no_convert = true
+// (pixelcopy.inl:44), тобто відправить сирі байти RGB565 у 18-бітний потік.
+// Через це чорний стає синім, а білий текст зникає.
+//
+// Тому конвертуємо явно: RGB565 -> 3 байти R,G,B і віддаємо готовий буфер.
+// Кольори при цьому не залежать від того, яку глибину вибрав драйвер.
+// Конвертуємо частинами: 480x16 px = 7680 px * 3 байти = 23040 байт.
+// Буфер LVGL приходить блоками 480x40, тому один flush іде 2-3 викликами.
+// Менший блок береже внутрішню RAM: LVGL-буфери (2 x 480x40 x 2 байти)
+// виділяються окремо і теж живуть у внутрішній RAM.
+static constexpr size_t MAX_BLOCK_PX = 480 * 16;
+
+// DMA на ESP32-S3 потребує вирівняного буфера у внутрішній RAM.
+alignas(16) static uint8_t s_lineBuffer[MAX_BLOCK_PX * 3];
+static size_t s_lineBufferPx = 0;
+
+void writePixelsRgb565(const uint16_t* pixels, size_t count, size_t capacityPx)
+{
+    if (pixels == nullptr || count == 0)
+    {
+        return;
+    }
+
+    if (capacityPx == 0 || capacityPx > MAX_BLOCK_PX)
+    {
+        capacityPx = MAX_BLOCK_PX;
+    }
+
+    // Якщо буфер не підходить, конвертуємо частинами.
+    if (s_lineBufferPx < capacityPx)
+    {
+        s_lineBufferPx = capacityPx;
+    }
+
+    size_t offset = 0;
+    while (offset < count)
+    {
+        size_t chunk = count - offset;
+        if (chunk > s_lineBufferPx)
+        {
+            chunk = s_lineBufferPx;
+        }
+
+        uint8_t* dst = s_lineBuffer;
+        for (size_t i = 0; i < chunk; ++i)
+        {
+            uint16_t c = pixels[offset + i];
+
+            // RGB565: rrrrrggg gggbbbbb
+            uint8_t r = (uint8_t)((c >> 11) & 0x1F);
+            uint8_t g = (uint8_t)((c >> 5) & 0x3F);
+            uint8_t b = (uint8_t)(c & 0x1F);
+
+            *dst++ = (uint8_t)((r << 3) | (r >> 2));
+            *dst++ = (uint8_t)((g << 2) | (g >> 4));
+            *dst++ = (uint8_t)((b << 3) | (b >> 2));
+        }
+
+        // Явний тип bgr888_t: LovyanGFX бачить 24-бітне джерело і конвертує
+        // його у власний порядок байтів панелі, не вважаючи дані "готовими".
+        s_lcd.writePixels(reinterpret_cast<const lgfx::bgr888_t*>(s_lineBuffer), chunk);
+
+        offset += chunk;
+    }
+}
+
+void writePixelsLvgl(const lv_color_t* color, size_t count)
+{
+    if (color == nullptr)
+    {
+        return;
+    }
+
+    // lv_color_t - обʼєднання з полем full (uint16_t RGB565).
+    writePixelsRgb565(&color->full, count, MAX_BLOCK_PX);
+}
+
 bool readTouch(int32_t* x, int32_t* y)
 {
     lgfx::touch_point_t tp;

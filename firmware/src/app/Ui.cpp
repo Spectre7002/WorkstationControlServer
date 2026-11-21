@@ -981,7 +981,14 @@ static void dispFlush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* col
 
     lcd.startWrite();
     lcd.setAddrWindow(area->x1, area->y1, w, h);
-    lcd.writePixels((lgfx::rgb565_t*)&color_p->full, w * h);
+
+    // ILI9488 по SPI працює лише в 18-бітному режимі (Panel_ILI948x: будь-яка
+    // глибина при bus_spi стає rgb888_3Byte). Якщо віддати буфер як uint16_t*
+    // або rgb565_t*, LovyanGFX побачить збіг глибин, виставить no_convert
+    // і зашле сирі 16-бітні байти в 18-бітну панель - чорний стає синім,
+    // білий текст зникає. Тому конвертуємо RGB565 -> RGB888 явно.
+    display::writePixelsLvgl(color_p, (size_t)w * (size_t)h);
+
     lcd.endWrite();
 
     lv_disp_flush_ready(drv);

@@ -16,6 +16,15 @@
 #define LGFX_FREQ_WRITE 40000000
 #endif
 
+// Інверсія кольорів панелі.
+// На цій TN-матриці без інверсії темні кольори світяться синім, а білий текст
+// не читається, тому для прошивки увімкнено інверсію.
+// Скетч display_test збирається з -DLGFX_INVERT=0, щоб перевірка кольорів
+// лишалася валідною.
+#ifndef LGFX_INVERT
+#define LGFX_INVERT 1
+#endif
+
 // Дисплей (ILI9488, SPI2_HOST)
 static constexpr int LGFX_PIN_LCD_SCLK = 12;
 static constexpr int LGFX_PIN_LCD_MOSI = 11;
@@ -72,7 +81,7 @@ public:
             cfg.offset_y        = 0;
             cfg.offset_rotation = 0;
             cfg.readable        = false; // читання неможливе без MISO
-            cfg.invert          = false; // якщо кольори інвертовані - true
+            cfg.invert          = LGFX_INVERT != 0; // TN-матриця: без інверсії темне світиться синім
             cfg.rgb_order       = false; // якщо червоний/синій переплутані - true
             cfg.dlen_16bit      = false;
             cfg.bus_shared      = false;
