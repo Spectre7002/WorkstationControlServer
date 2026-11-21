@@ -279,11 +279,29 @@ void SerialLink::handleLine(const char* line)
 
     if (strcmp(type, "media") == 0)
     {
+        // Поле play може прийти і числом (1/0), і bool (true/false):
+        // System.Text.Json на ПК серіалізує bool як true/false, а тести
+        // й старі версії прошивки надсилали 1/0. Приймаємо обидві форми.
+        bool playing = false;
+        JsonVariant play = doc["play"];
+        if (play.is<bool>())
+        {
+            playing = play.as<bool>();
+        }
+        else if (play.is<int>())
+        {
+            playing = play.as<int>() != 0;
+        }
+        else if (play.is<const char*>())
+        {
+            const char* text = play.as<const char*>();
+            playing = (text != nullptr) &&
+                      (strcmp(text, "1") == 0 || strcmp(text, "true") == 0);
+        }
+
         if (_state != nullptr)
         {
-            _state->setMedia(doc["title"] | "",
-                             doc["artist"] | "",
-                             (doc["play"] | 0) != 0);
+            _state->setMedia(doc["title"] | "", doc["artist"] | "", playing);
         }
         return;
     }

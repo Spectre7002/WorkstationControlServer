@@ -1,31 +1,21 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Windows.Forms;
-using WorkstationControlServer.Sensors;
-using WorkstationControlServer.Models;
 using WorkstationControlServer.Audio;
-using WorkstationControlServer.SystemActions;
+using WorkstationControlServer.Communication;
+using WorkstationControlServer.Core;
+using WorkstationControlServer.Models;
 using WorkstationControlServer.ProcessManagement;
+using WorkstationControlServer.Sensors;
 using System.IO;
 
 namespace WorkstationControlServer
 {
     public partial class Form1 : Form
     {
-        private TelemetryService _telemetryService;
-        private AudioController _audioController;
-        private NetworkMonitor _networkMonitor;
-        private TrafficMonitor _trafficMonitor;
-        private ActiveWindowTracker _windowTracker;
-
-        private SystemController _sysController;
-        private BrightnessController _brightnessController;
-        private TaskManager _taskManager;
-        private MediaController _mediaController;
-        private GsmTcTrackMonitor _trackMonitor;
-
-        private System.Windows.Forms.Timer _timer;
+        private ServerCore _core;
 
         private TextBox _txtProfile;
         private TextBox _txtLog;
@@ -39,74 +29,72 @@ namespace WorkstationControlServer
         private CheckBox _chkMicMute;
 
         private FlowLayoutPanel _pnlApps;
-        private Dictionary<int, Panel> _appPanels;
+        private Dictionary<string, Panel> _appPanels;
 
         private Label _lblTrackTitle;
         private Label _lblTrackArtist;
         private PictureBox _picAlbumArt;
 
-        private bool _isUpdatingFromSystem = false;
-        private bool _isTelemetryActive = false;
+        private SerialManager _serial = null!;
+        private DeviceBridge _bridge = null!;
+        private ComboBox _cmbPort = null!;
+        private Button _btnConnect = null!;
+        private Label _lblSerialStatus = null!;
+        private RichTextBox _rtbEspLog = null!;
+        private Button _btnLogPause = null!;
+        private TextBox _txtManual = null!;
 
-        private delegate void SyncAudioUIDelegate(float volume, bool isMuted);
-        private delegate void SyncMicUIDelegate(bool isMuted);
-        private delegate void UpdateNetworkUIDelegate(string appName, string ip, int ping, string country);
+        private bool _isUpdatingFromSystem = false;
+        private bool _isMonitoring = false;
+        private bool _espLogPaused = false;
 
         private string _lastPingStr = "Очікування мережевої активності...";
+        private double _downloadMBps;
+        private double _uploadMBps;
 
         public Form1()
         {
-            _appPanels = new Dictionary<int, Panel>();
-
-            _sysController = new SystemController();
-            _brightnessController = new BrightnessController();
-            _taskManager = new TaskManager();
-            _mediaController = new MediaController();
-            _trafficMonitor = new TrafficMonitor();
-            _windowTracker = new ActiveWindowTracker();
+            _appPanels = new Dictionary<string, Panel>(StringComparer.OrdinalIgnoreCase);
 
             SetupUI();
+
+            _core = new ServerCore();
+            _core.TelemetryUpdated += Core_TelemetryUpdated;
+            _core.TrafficUpdated += Core_TrafficUpdated;
+            _core.NetworkUpdated += Core_NetworkUpdated;
+            _core.MasterAudioChanged += Core_MasterAudioChanged;
+            _core.MicChanged += Core_MicChanged;
+            _core.AppAudioChanged += Core_AppAudioChanged;
+            _core.TrackChanged += Core_TrackChanged;
+            _core.ProfileChanged += Core_ProfileChanged;
+            _core.ProcessesUpdated += Core_ProcessesUpdated;
+
+            _serial = new SerialManager();
+            _serial.ConnectionChanged += Serial_ConnectionChanged;
+            _serial.LineReceived += Serial_LineReceived;
+            _serial.LineSent += Serial_LineSent;
+
+            _bridge = new DeviceBridge(_core, _serial);
+
             this.Shown += new EventHandler(Form1_Shown);
-            _telemetryService = new TelemetryService();
-            _telemetryService.Start();
-
-            _audioController = new AudioController();
-            _audioController.AudioStateChanged += new AudioStateChangedHandler(AudioController_AudioStateChanged);
-            _audioController.MicStateChanged += new MicStateChangedHandler(AudioController_MicStateChanged);
-
-            _networkMonitor = new NetworkMonitor();
-            _networkMonitor.NetworkStatsUpdated += new NetworkStatsUpdatedHandler(NetworkMonitor_NetworkStatsUpdated);
-            _networkMonitor.Start();
-
-            _isUpdatingFromSystem = true;
-
-            _tbVolume.Value = (int)_audioController.GetMasterVolume();
-            _chkMute.Checked = _audioController.GetMute();
-            _chkMicMute.Checked = _audioController.GetMicMute();
-
-            int currentBrightness = _brightnessController.GetBrightness();
-            if (currentBrightness >= 0 && currentBrightness <= 100)
-            {
-                _tbBrightness.Value = currentBrightness;
-            }
-
-            _isUpdatingFromSystem = false;
-
-            _timer = new System.Windows.Forms.Timer();
-            _timer.Interval = 1000;
-            _timer.Tick += new EventHandler(Timer_Tick);
-            _timer.Start();
         }
 
         private void SetupUI()
         {
             this.Font = new Font("Segoe UI", 12F, FontStyle.Regular);
             this.Width = 1200;
-            this.Height = 1150;
+            // При масштабуванні 125% елементи ростуть у 1.25 раза, тому
+            // загальна висота мусить лишатися в межах 920-940 px, інакше
+            // нижній ряд кнопок медіа йде під панель завдань Windows.
+            // AutoScroll дає доступ до решти, якщо екран усе одно замалий.
+            this.Height = 930;
+            this.ClientSize = new Size(1200, 890);
+            this.AutoScroll = true;
             this.Text = "Workstation Control Server";
             this.FormBorderStyle = FormBorderStyle.FixedSingle;
             this.MaximizeBox = false;
             this.StartPosition = FormStartPosition.CenterScreen;
+            this.AutoScaleMode = AutoScaleMode.Font;
 
             _btnStart = new Button();
             _btnStart.Text = "Почати моніторинг заліза";
@@ -130,103 +118,106 @@ namespace WorkstationControlServer
 
             _txtLog = new TextBox();
             _txtLog.Multiline = true;
-            _txtLog.Top = 135;
+            _txtLog.Top = 128;
             _txtLog.Left = 20;
             _txtLog.Width = 550;
-            _txtLog.Height = 350;
+            _txtLog.Height = 250;
             _txtLog.ReadOnly = true;
-            _txtLog.Text = "Телеметрія на паузі. Аудіо та Мережа працюють фоново.";
+            _txtLog.Text = "Моніторинг на паузі.";
             this.Controls.Add(_txtLog);
 
             _txtTasks = new TextBox();
             _txtTasks.Multiline = true;
-            _txtTasks.Top = 505;
+            _txtTasks.Top = 386;
             _txtTasks.Left = 20;
             _txtTasks.Width = 550;
-            _txtTasks.Height = 280;
+            _txtTasks.Height = 180;
             _txtTasks.ReadOnly = true;
             _txtTasks.Text = "Очікування даних диспетчера задач...";
             this.Controls.Add(_txtTasks);
 
-            Button btnLock = new Button() { Text = "Блокувати", Top = 805, Left = 20, Width = 130, Height = 45 };
+            Button btnLock = new Button() { Text = "Блокувати", Top = 574, Left = 20, Width = 130, Height = 42 };
             btnLock.Click += new EventHandler(BtnLock_Click);
             this.Controls.Add(btnLock);
 
-            Button btnScreenOff = new Button() { Text = "Вимк. Екран", Top = 805, Left = 160, Width = 130, Height = 45 };
+            Button btnScreenOff = new Button() { Text = "Вимк. Екран", Top = 574, Left = 160, Width = 130, Height = 42 };
             btnScreenOff.Click += new EventHandler(BtnScreenOff_Click);
             this.Controls.Add(btnScreenOff);
 
-            Button btnSleep = new Button() { Text = "Сон", Top = 805, Left = 300, Width = 130, Height = 45 };
+            Button btnSleep = new Button() { Text = "Сон", Top = 574, Left = 300, Width = 130, Height = 42 };
             btnSleep.Click += new EventHandler(BtnSleep_Click);
             this.Controls.Add(btnSleep);
 
-            Button btnShutdown = new Button() { Text = "Вимкнути", Top = 805, Left = 440, Width = 130, Height = 45 };
+            Button btnShutdown = new Button() { Text = "Вимкнути", Top = 574, Left = 440, Width = 130, Height = 42 };
             btnShutdown.Click += new EventHandler(BtnShutdown_Click);
             this.Controls.Add(btnShutdown);
 
             Label lblBrightness = new Label();
             lblBrightness.Text = "Яскравість екрану:";
-            lblBrightness.Top = 875;
+            lblBrightness.Top = 626;
             lblBrightness.Left = 20;
             lblBrightness.Width = 160;
-            lblBrightness.Height = 30;
+            lblBrightness.Height = 28;
             this.Controls.Add(lblBrightness);
 
             _tbBrightness = new TrackBar();
             _tbBrightness.Minimum = 0;
             _tbBrightness.Maximum = 100;
             _tbBrightness.TickFrequency = 10;
-            _tbBrightness.Top = 870;
+            _tbBrightness.Top = 621;
             _tbBrightness.Left = 180;
             _tbBrightness.Width = 390;
+            _tbBrightness.Height = 45;
             _tbBrightness.Scroll += new EventHandler(TbBrightness_Scroll);
             this.Controls.Add(_tbBrightness);
 
             Label lblSys = new Label();
             lblSys.Text = "Головний звук:";
-            lblSys.Top = 935;
+            lblSys.Top = 674;
             lblSys.Left = 20;
             lblSys.Width = 140;
-            lblSys.Height = 30;
+            lblSys.Height = 28;
             this.Controls.Add(lblSys);
 
             _tbVolume = new TrackBar();
             _tbVolume.Minimum = 0;
             _tbVolume.Maximum = 100;
             _tbVolume.TickFrequency = 10;
-            _tbVolume.Top = 930;
+            _tbVolume.Top = 669;
             _tbVolume.Left = 160;
             _tbVolume.Width = 230;
+            _tbVolume.Height = 45;
             _tbVolume.Scroll += new EventHandler(TbVolume_Scroll);
             this.Controls.Add(_tbVolume);
 
             _chkMute = new CheckBox();
             _chkMute.Text = "Mute";
-            _chkMute.Top = 935;
-            _chkMute.Left = 390;
+            _chkMute.Top = 676;
+            _chkMute.Left = 400;
             _chkMute.Width = 80;
-            _chkMute.Height = 30;
+            _chkMute.Height = 28;
             _chkMute.CheckedChanged += new EventHandler(ChkMute_CheckedChanged);
             this.Controls.Add(_chkMute);
 
             _chkMicMute = new CheckBox();
             _chkMicMute.Text = "Mic Mute";
-            _chkMicMute.Top = 935;
-            _chkMicMute.Left = 470;
+            _chkMicMute.Top = 676;
+            _chkMicMute.Left = 480;
             _chkMicMute.Width = 100;
-            _chkMicMute.Height = 30;
+            _chkMicMute.Height = 28;
             _chkMicMute.CheckedChanged += new EventHandler(ChkMicMute_CheckedChanged);
             this.Controls.Add(_chkMicMute);
 
-            Button btnPrev = new Button() { Text = "⏪ Попередня", Top = 985, Left = 20, Width = 150, Height = 45 };
+            // Нижній ряд медіа: має закінчуватися вище панелі завдань Windows.
+            Button btnPrev = new Button() { Text = "⏪ Попередня", Top = 726, Left = 20, Width = 150, Height = 42 };
             btnPrev.Click += new EventHandler(BtnPrev_Click);
             this.Controls.Add(btnPrev);
 
-            Button btnPlay = new Button() { Text = "⏯ Play / Pause", Top = 985, Left = 190, Width = 200, Height = 45 };
+            Button btnPlay = new Button() { Text = "⏯ Play / Pause", Top = 726, Left = 190, Width = 200, Height = 42 };
             btnPlay.Click += new EventHandler(BtnPlay_Click);
             this.Controls.Add(btnPlay);
 
-            Button btnNext = new Button() { Text = "Наступна ⏩", Top = 985, Left = 410, Width = 160, Height = 45 };
+            Button btnNext = new Button() { Text = "Наступна ⏩", Top = 726, Left = 410, Width = 160, Height = 42 };
             btnNext.Click += new EventHandler(BtnNext_Click);
             this.Controls.Add(btnNext);
 
@@ -254,90 +245,316 @@ namespace WorkstationControlServer
 
             _lblTrackTitle = new Label();
             _lblTrackTitle.Text = "Трек не відтворюється";
-            _lblTrackTitle.Top = 270;
+            _lblTrackTitle.Top = 264;
             _lblTrackTitle.Left = 685;
             _lblTrackTitle.Width = 475;
-            _lblTrackTitle.Height = 30;
+            _lblTrackTitle.Height = 28;
             _lblTrackTitle.AutoEllipsis = true;
             this.Controls.Add(_lblTrackTitle);
 
             _lblTrackArtist = new Label();
             _lblTrackArtist.Text = string.Empty;
-            _lblTrackArtist.Top = 310;
+            _lblTrackArtist.Top = 298;
             _lblTrackArtist.Left = 685;
             _lblTrackArtist.Width = 475;
-            _lblTrackArtist.Height = 30;
+            _lblTrackArtist.Height = 28;
             _lblTrackArtist.AutoEllipsis = true;
             this.Controls.Add(_lblTrackArtist);
 
             Label lblAppsHeader = new Label();
             lblAppsHeader.Text = "Гучність запущених програм:";
-            lblAppsHeader.Top = 365;
+            lblAppsHeader.Top = 344;
             lblAppsHeader.Left = 590;
             lblAppsHeader.Width = 570;
-            lblAppsHeader.Height = 30;
+            lblAppsHeader.Height = 26;
             this.Controls.Add(lblAppsHeader);
 
+            // Висоту зменшено: панель програм більше не з'їдає місце
+            // під нижнім рядом медіа-кнопок.
             _pnlApps = new FlowLayoutPanel();
-            _pnlApps.Top = 400;
+            _pnlApps.Top = 374;
             _pnlApps.Left = 590;
             _pnlApps.Width = 570;
-            _pnlApps.Height = 630;
+            _pnlApps.Height = 250;
             _pnlApps.AutoScroll = true;
             _pnlApps.BorderStyle = BorderStyle.FixedSingle;
             this.Controls.Add(_pnlApps);
+
+            Panel espPanel = new Panel();
+            espPanel.Top = 634;
+            espPanel.Left = 590;
+            espPanel.Width = 570;
+            espPanel.Height = 236;
+            espPanel.BorderStyle = BorderStyle.FixedSingle;
+            espPanel.AutoScroll = true;
+            this.Controls.Add(espPanel);
+
+            Label lblEspHeader = new Label();
+            lblEspHeader.Text = "ESP Console";
+            lblEspHeader.Top = 8;
+            lblEspHeader.Left = 10;
+            lblEspHeader.Width = 200;
+            lblEspHeader.Height = 24;
+            lblEspHeader.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
+            espPanel.Controls.Add(lblEspHeader);
+
+            _cmbPort = new ComboBox();
+            _cmbPort.Top = 32;
+            _cmbPort.Left = 10;
+            _cmbPort.Width = 110;
+            _cmbPort.Height = 30;
+            _cmbPort.DropDownStyle = ComboBoxStyle.DropDownList;
+            espPanel.Controls.Add(_cmbPort);
+
+            _btnConnect = new Button();
+            _btnConnect.Text = "Підключити";
+            _btnConnect.Top = 31;
+            _btnConnect.Left = 128;
+            _btnConnect.Width = 120;
+            _btnConnect.Height = 32;
+            _btnConnect.Click += new EventHandler(BtnConnect_Click);
+            espPanel.Controls.Add(_btnConnect);
+
+            _lblSerialStatus = new Label();
+            _lblSerialStatus.Text = "Порт не підключено";
+            _lblSerialStatus.Top = 37;
+            _lblSerialStatus.Left = 256;
+            _lblSerialStatus.Width = 304;
+            _lblSerialStatus.Height = 24;
+            _lblSerialStatus.AutoEllipsis = true;
+            _lblSerialStatus.ForeColor = Color.Firebrick;
+            espPanel.Controls.Add(_lblSerialStatus);
+
+            _rtbEspLog = new RichTextBox();
+            _rtbEspLog.Top = 68;
+            _rtbEspLog.Left = 10;
+            _rtbEspLog.Width = 550;
+            _rtbEspLog.Height = 122;
+            _rtbEspLog.ReadOnly = true;
+            _rtbEspLog.BackColor = Color.Black;
+            _rtbEspLog.ForeColor = Color.White;
+            _rtbEspLog.Font = new Font("Consolas", 9F, FontStyle.Regular);
+            _rtbEspLog.WordWrap = false;
+            _rtbEspLog.HideSelection = false;
+            espPanel.Controls.Add(_rtbEspLog);
+
+            _btnLogPause = new Button();
+            _btnLogPause.Text = "Пауза";
+            _btnLogPause.Top = 196;
+            _btnLogPause.Left = 10;
+            _btnLogPause.Width = 110;
+            _btnLogPause.Height = 30;
+            _btnLogPause.Click += new EventHandler(BtnLogPause_Click);
+            espPanel.Controls.Add(_btnLogPause);
+
+            Button btnLogClear = new Button();
+            btnLogClear.Text = "Очистити";
+            btnLogClear.Top = 196;
+            btnLogClear.Left = 128;
+            btnLogClear.Width = 100;
+            btnLogClear.Height = 30;
+            btnLogClear.Click += new EventHandler(BtnLogClear_Click);
+            espPanel.Controls.Add(btnLogClear);
+
+            _txtManual = new TextBox();
+            _txtManual.Top = 196;
+            _txtManual.Left = 236;
+            _txtManual.Width = 210;
+            _txtManual.Height = 30;
+            espPanel.Controls.Add(_txtManual);
+
+            Button btnSend = new Button();
+            btnSend.Text = "Надіслати";
+            btnSend.Top = 195;
+            btnSend.Left = 454;
+            btnSend.Width = 106;
+            btnSend.Height = 32;
+            btnSend.Click += new EventHandler(BtnSend_Click);
+            espPanel.Controls.Add(btnSend);
+        }
+
+        private void Form1_Shown(object sender, EventArgs e)
+        {
+            RefreshPorts();
+            _core.Start();
+
+            int currentBrightness = _core.GetBrightness();
+            if (currentBrightness >= 0 && currentBrightness <= 100)
+            {
+                _isUpdatingFromSystem = true;
+                _tbBrightness.Value = currentBrightness;
+                _isUpdatingFromSystem = false;
+            }
+        }
+
+        private void RefreshPorts()
+        {
+            _cmbPort.Items.Clear();
+            _cmbPort.Items.Add("Авто (CH340)");
+
+            foreach (string port in SerialManager.GetPortNames())
+            {
+                _cmbPort.Items.Add(port);
+            }
+
+            string preferred = _core.Config.Port;
+            if (string.IsNullOrEmpty(preferred))
+            {
+                preferred = SerialManager.FindCh340Port() ?? string.Empty;
+            }
+
+            int index = preferred.Length > 0 ? _cmbPort.Items.IndexOf(preferred) : 0;
+            _cmbPort.SelectedIndex = index >= 0 ? index : 0;
+        }
+
+        private void BtnConnect_Click(object? sender, EventArgs e)
+        {
+            if (_serial.IsRunning)
+            {
+                _serial.Stop();
+                _btnConnect.Text = "Підключити";
+                _lblSerialStatus.Text = "Відключено";
+                _lblSerialStatus.ForeColor = Color.Firebrick;
+                AppendEspLog("--- Зупинено вручну", Color.Gray);
+                return;
+            }
+
+            string port = _cmbPort.SelectedIndex <= 0
+                ? string.Empty
+                : (_cmbPort.SelectedItem as string ?? string.Empty);
+
+            _serial.Start(port, _core.Config.Baud);
+            _btnConnect.Text = "Відключити";
+            _lblSerialStatus.Text = port.Length == 0 ? "Очікування CH340..." : "Очікування " + port + "...";
+            _lblSerialStatus.ForeColor = Color.DarkOrange;
+            AppendEspLog(
+                "--- Старт, порт: " + (port.Length == 0 ? "авто CH340" : port) +
+                ", " + _core.Config.Baud,
+                Color.Gray);
+        }
+
+        private void BtnLogPause_Click(object? sender, EventArgs e)
+        {
+            _espLogPaused = !_espLogPaused;
+            _btnLogPause.Text = _espLogPaused ? "Продовжити" : "Пауза";
+        }
+
+        private void BtnLogClear_Click(object? sender, EventArgs e)
+        {
+            _rtbEspLog.Clear();
+        }
+
+        private void BtnSend_Click(object? sender, EventArgs e)
+        {
+            string line = _txtManual.Text.Trim();
+            if (line.Length == 0)
+            {
+                return;
+            }
+
+            if (!_serial.IsRunning)
+            {
+                AppendEspLog("--- Порт не запущено", Color.Firebrick);
+                return;
+            }
+
+            _serial.SendLine(line, SendPriority.High);
+            _txtManual.Clear();
+        }
+
+        private void Serial_ConnectionChanged(bool isConnected, string portName)
+        {
+            PostToUi(() =>
+            {
+                _lblSerialStatus.Text = isConnected
+                    ? "Підключено: " + portName
+                    : "Немає зв'язку, перепідключення...";
+                _lblSerialStatus.ForeColor = isConnected ? Color.Green : Color.Firebrick;
+                AppendEspLog(isConnected ? "--- Підключено " + portName : "--- Відключено " + portName, Color.Gray);
+            });
+        }
+
+        private void Serial_LineReceived(string line)
+        {
+            PostToUi(() => AppendEspLog("RX  " + line, Color.LightGreen));
+        }
+
+        private void Serial_LineSent(string line)
+        {
+            PostToUi(() => AppendEspLog("TX  " + line, Color.LightSkyBlue));
+        }
+
+        private void AppendEspLog(string text, Color color)
+        {
+            if (_espLogPaused || _rtbEspLog.IsDisposed)
+            {
+                return;
+            }
+
+            if (_rtbEspLog.TextLength > 60000)
+            {
+                _rtbEspLog.Clear();
+            }
+
+            _rtbEspLog.SelectionStart = _rtbEspLog.TextLength;
+            _rtbEspLog.SelectionLength = 0;
+            _rtbEspLog.SelectionColor = color;
+            _rtbEspLog.AppendText(DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture) + "  " + text + Environment.NewLine);
+            _rtbEspLog.SelectionStart = _rtbEspLog.TextLength;
+            _rtbEspLog.ScrollToCaret();
         }
 
         private void BtnStart_Click(object sender, EventArgs e)
         {
-            _isTelemetryActive = !_isTelemetryActive;
+            _isMonitoring = !_isMonitoring;
+            _core.SetActivePage(_isMonitoring ? "all" : "none");
 
-            if (_isTelemetryActive)
+            if (_isMonitoring)
             {
                 _btnStart.Text = "Зупинити моніторинг заліза";
             }
             else
             {
                 _btnStart.Text = "Почати моніторинг заліза";
-                _txtLog.Text = "Телеметрія на паузі. Аудіо та Мережа працюють фоново.";
+                _txtLog.Text = "Моніторинг на паузі.";
                 _txtTasks.Text = "Моніторинг процесів на паузі.";
             }
         }
 
         private void BtnPrev_Click(object sender, EventArgs e)
         {
-            _mediaController.PrevTrack();
+            _core.MediaPrev(CommandSource.Form);
         }
 
         private void BtnPlay_Click(object sender, EventArgs e)
         {
-            _mediaController.PlayPause();
+            _core.MediaPlayPause(CommandSource.Form);
         }
 
         private void BtnNext_Click(object sender, EventArgs e)
         {
-            _mediaController.NextTrack();
+            _core.MediaNext(CommandSource.Form);
         }
 
         private void TbBrightness_Scroll(object sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
-            _brightnessController.SetBrightness(_tbBrightness.Value);
+            _core.SetBrightness(CommandSource.Form, _tbBrightness.Value);
         }
 
         private void BtnLock_Click(object sender, EventArgs e)
         {
-            _sysController.LockPC();
+            _core.LockPC(CommandSource.Form);
         }
 
         private void BtnScreenOff_Click(object sender, EventArgs e)
         {
-            _sysController.TurnOffMonitor(this.Handle);
+            _core.TurnOffMonitor(CommandSource.Form);
         }
 
         private void BtnSleep_Click(object sender, EventArgs e)
         {
-            _sysController.SleepPC();
+            _core.SleepPC(CommandSource.Form);
         }
 
         private void BtnShutdown_Click(object sender, EventArgs e)
@@ -345,98 +562,237 @@ namespace WorkstationControlServer
             DialogResult dialogResult = MessageBox.Show("Ви дійсно хочете вимкнути комп'ютер?", "Підтвердження", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (dialogResult == DialogResult.Yes)
             {
-                _sysController.ShutdownPC();
+                _core.ShutdownPC(CommandSource.Form);
             }
         }
 
         private void TbVolume_Scroll(object sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
-            _audioController.SetMasterVolume(_tbVolume.Value);
+            _core.SetMasterVolume(CommandSource.Form, _tbVolume.Value);
         }
 
         private void ChkMute_CheckedChanged(object sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
-            _audioController.SetMute(_chkMute.Checked);
+            _core.SetMute(CommandSource.Form, _chkMute.Checked);
         }
 
         private void ChkMicMute_CheckedChanged(object sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
-            _audioController.SetMicMute(_chkMicMute.Checked);
-        }
-
-        private void AudioController_AudioStateChanged(float volume, bool isMuted)
-        {
-            SyncAudioUI(volume, isMuted);
-        }
-
-        private void AudioController_MicStateChanged(bool isMuted)
-        {
-            SyncMicUI(isMuted);
-        }
-
-        private void NetworkMonitor_NetworkStatsUpdated(string appName, string ip, int ping, string country)
-        {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            if (this.InvokeRequired)
-            {
-                this.Invoke(new UpdateNetworkUIDelegate(NetworkMonitor_NetworkStatsUpdated), new object[] { appName, ip, ping, country });
-                return;
-            }
-
-            if (appName == "Немає активних програм")
-            {
-                _lastPingStr = "Очікування ігрової активності...";
-            }
-            else
-            {
-                _lastPingStr = string.Format("[{0}] Сервер: {1} | Ping: {2}ms | {3}", appName.ToUpper(), ip, ping, country);
-            }
-        }
-
-        private void SyncAudioUI(float volume, bool isMuted)
-        {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            if (this.InvokeRequired)
-            {
-                this.Invoke(new SyncAudioUIDelegate(SyncAudioUI), new object[] { volume, isMuted });
-                return;
-            }
-            _isUpdatingFromSystem = true;
-            _tbVolume.Value = (int)volume;
-            _chkMute.Checked = isMuted;
-            _isUpdatingFromSystem = false;
-        }
-
-        private void SyncMicUI(bool isMuted)
-        {
-            if (this.IsDisposed || !this.IsHandleCreated) return;
-            if (this.InvokeRequired)
-            {
-                this.Invoke(new SyncMicUIDelegate(SyncMicUI), new object[] { isMuted });
-                return;
-            }
-            _isUpdatingFromSystem = true;
-            _chkMicMute.Checked = isMuted;
-            _isUpdatingFromSystem = false;
+            _core.SetMicMute(CommandSource.Form, _chkMicMute.Checked);
         }
 
         private void AppVolume_Scroll(object sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
             TrackBar tb = (TrackBar)sender;
-            int processId = (int)tb.Tag;
-            _audioController.SetApplicationVolume(processId, tb.Value);
+            string processName = (string)tb.Tag;
+            _core.SetAppVolume(CommandSource.Form, processName, tb.Value);
         }
 
         private void AppMute_CheckedChanged(object sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
             CheckBox chk = (CheckBox)sender;
-            int processId = (int)chk.Tag;
-            _audioController.SetApplicationMute(processId, chk.Checked);
+            string processName = (string)chk.Tag;
+            _core.SetAppMute(CommandSource.Form, processName, chk.Checked);
+        }
+
+        // Події ядра приходять з фонових потоків, тому всі оновлення йдуть через BeginInvoke.
+        private void PostToUi(Action action)
+        {
+            if (IsDisposed || !IsHandleCreated)
+            {
+                return;
+            }
+
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(action);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Вікно вже закривається
+                }
+                return;
+            }
+
+            action();
+        }
+
+        private void Core_TelemetryUpdated(TelemetryData data)
+        {
+            PostToUi(() => RenderTelemetry(data));
+        }
+
+        private void Core_TrafficUpdated(double downloadMBps, double uploadMBps)
+        {
+            PostToUi(() =>
+            {
+                _downloadMBps = downloadMBps;
+                _uploadMBps = uploadMBps;
+                RenderNetwork();
+            });
+        }
+
+        private void Core_NetworkUpdated(string appName, string ip, int ping, string country)
+        {
+            PostToUi(() =>
+            {
+                if (appName == "Немає активних програм")
+                {
+                    _lastPingStr = "Очікування ігрової активності...";
+                }
+                else
+                {
+                    string pingStr = ping < 0 ? "N/A" : ping + " ms";
+                    _lastPingStr = string.Format("[{0}] Сервер: {1} | Ping: {2} | {3}", appName.ToUpper(), ip, pingStr, country);
+                }
+
+                RenderNetwork();
+            });
+        }
+
+        private void Core_MasterAudioChanged(float volume, bool isMuted)
+        {
+            PostToUi(() => RenderMasterAudio(volume, isMuted));
+        }
+
+        private void Core_MicChanged(bool isMuted)
+        {
+            PostToUi(() => RenderMic(isMuted));
+        }
+
+        private void Core_AppAudioChanged(List<AudioSessionInfo> sessions)
+        {
+            PostToUi(() => RenderApps(sessions));
+        }
+
+        private void Core_TrackChanged(TrackState track)
+        {
+            PostToUi(() => RenderTrack(track));
+        }
+
+        private void Core_ProfileChanged(string windowTitle, string processName, string profile)
+        {
+            PostToUi(() => RenderProfile(windowTitle, processName, profile));
+        }
+
+        private void Core_ProcessesUpdated(List<ProcessInfo> processes)
+        {
+            PostToUi(() => RenderProcesses(processes));
+        }
+
+        private void RenderTelemetry(TelemetryData data)
+        {
+            string gpuTemp = data.GpuTemperature > 0
+                ? data.GpuTemperature + " °C" + (data.GpuTempIsEstimated ? " (iGPU)" : "")
+                : "N/A";
+
+            string log = "=== Показники заліза ===\r\n\r\n";
+            log += string.Format("CPU Температура:\t{0} °C\r\n", data.CpuTemperature);
+            log += string.Format("CPU Навантаження:\t{0} %\r\n", data.CpuLoad);
+            log += string.Format("CPU Частота:\t\t{0} MHz\r\n\r\n", data.CpuClock);
+
+            log += string.Format("GPU Температура:\t{0}\r\n", gpuTemp);
+            log += string.Format("GPU Навантаження:\t{0} %\r\n", data.GpuLoad);
+            log += string.Format("GPU Частота:\t\t{0} MHz\r\n\r\n", data.GpuClock);
+
+            log += string.Format("ОЗП Використання:\t{0} %  ({1:0.0} / {2:0.0} GB)\r\n", data.RamUsagePercent, data.RamUsedGB, data.RamTotalGB);
+            log += string.Format("ОЗП Частота:\t\t{0} MT/s\r\n", data.RamSpeedMts);
+
+            _txtLog.Text = log;
+        }
+
+        private void RenderProcesses(List<ProcessInfo> topProcs)
+        {
+            string taskLog = "=== Топ-5 процесів (ОЗП) ===\r\n\r\n";
+            foreach (ProcessInfo pInfo in topProcs)
+            {
+                taskLog += pInfo.Name + ": \t\t" + (pInfo.RamBytes / 1024 / 1024) + " MB\r\n";
+            }
+            _txtTasks.Text = taskLog;
+        }
+
+        private void RenderNetwork()
+        {
+            _txtNetwork.Text = _lastPingStr + string.Format("\r\n\r\nЗавантаження: {0:0.0} MB/s | Віддача: {1:0.0} MB/s", _downloadMBps, _uploadMBps);
+        }
+
+        private void RenderProfile(string windowTitle, string processName, string profile)
+        {
+            _txtProfile.Text = string.Format("Вікно: {0}  |  Процес: {1}  |  Профіль ESP32: {2}", windowTitle, processName, profile);
+        }
+
+        private void RenderMasterAudio(float volume, bool isMuted)
+        {
+            _isUpdatingFromSystem = true;
+            _tbVolume.Value = Math.Clamp((int)Math.Round(volume), 0, 100);
+            _chkMute.Checked = isMuted;
+            _isUpdatingFromSystem = false;
+        }
+
+        private void RenderMic(bool isMuted)
+        {
+            _isUpdatingFromSystem = true;
+            _chkMicMute.Checked = isMuted;
+            _isUpdatingFromSystem = false;
+        }
+
+        private void RenderApps(List<AudioSessionInfo> currentSessions)
+        {
+            List<string> namesToRemove = new List<string>();
+            foreach (string existingName in _appPanels.Keys)
+            {
+                bool found = false;
+                foreach (AudioSessionInfo session in currentSessions)
+                {
+                    if (string.Equals(session.ProcessName, existingName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) namesToRemove.Add(existingName);
+            }
+
+            foreach (string name in namesToRemove)
+            {
+                _pnlApps.Controls.Remove(_appPanels[name]);
+                _appPanels.Remove(name);
+            }
+
+            foreach (AudioSessionInfo session in currentSessions)
+            {
+                if (_appPanels.ContainsKey(session.ProcessName))
+                {
+                    Panel p = _appPanels[session.ProcessName];
+                    TrackBar tb = (TrackBar)p.Controls["tb_" + session.ProcessName];
+                    CheckBox chk = (CheckBox)p.Controls["chk_" + session.ProcessName];
+
+                    if (tb != null && chk != null)
+                    {
+                        int volume = (int)Math.Round(session.Volume);
+                        if (tb.Value != volume || chk.Checked != session.IsMuted)
+                        {
+                            _isUpdatingFromSystem = true;
+                            if (tb.Value != volume) tb.Value = volume;
+                            if (chk.Checked != session.IsMuted) chk.Checked = session.IsMuted;
+                            _isUpdatingFromSystem = false;
+                        }
+                    }
+                }
+                else
+                {
+                    Panel newPanel = CreateAppControlPanel(session);
+                    _appPanels.Add(session.ProcessName, newPanel);
+                    _pnlApps.Controls.Add(newPanel);
+                }
+            }
         }
 
         private Panel CreateAppControlPanel(AudioSessionInfo info)
@@ -444,22 +800,22 @@ namespace WorkstationControlServer
             Panel p = new Panel();
             p.Width = 540;
             p.Height = 85;
-            p.Name = "pnl_" + info.ProcessId;
+            p.Name = "pnl_" + info.ProcessName;
 
             Label lbl = new Label();
-            lbl.Text = info.ProcessName + " (PID: " + info.ProcessId + ")";
+            lbl.Text = info.ProcessName;
             lbl.Top = 5;
             lbl.Left = 10;
             lbl.Width = 450;
             p.Controls.Add(lbl);
 
             TrackBar tb = new TrackBar();
-            tb.Name = "tb_" + info.ProcessId;
-            tb.Tag = info.ProcessId;
+            tb.Name = "tb_" + info.ProcessName;
+            tb.Tag = info.ProcessName;
             tb.Minimum = 0;
             tb.Maximum = 100;
             tb.TickFrequency = 10;
-            tb.Value = (int)info.Volume;
+            tb.Value = (int)Math.Round(info.Volume);
             tb.Top = 35;
             tb.Left = 5;
             tb.Width = 430;
@@ -467,8 +823,8 @@ namespace WorkstationControlServer
             p.Controls.Add(tb);
 
             CheckBox chk = new CheckBox();
-            chk.Name = "chk_" + info.ProcessId;
-            chk.Tag = info.ProcessId;
+            chk.Name = "chk_" + info.ProcessName;
+            chk.Tag = info.ProcessName;
             chk.Text = "Mute";
             chk.Checked = info.IsMuted;
             chk.Top = 40;
@@ -480,168 +836,21 @@ namespace WorkstationControlServer
             return p;
         }
 
-        private void Timer_Tick(object sender, EventArgs e)
+        private void RenderTrack(TrackState track)
         {
-            string currentWindow = _windowTracker.GetActiveWindowTitle();
-            string profile = _windowTracker.DetermineProfile(currentWindow);
-            _txtProfile.Text = string.Format("Вікно: {0}  |  Профіль ESP32: {1}", currentWindow, profile);
-
-            _trafficMonitor.UpdateStats(out double downloadMBps, out double uploadMBps);
-            string netStr = _lastPingStr + string.Format("\r\n\r\nЗавантаження: {0:0.0} MB/s | Віддача: {1:0.0} MB/s", downloadMBps, uploadMBps);
-            _txtNetwork.Text = netStr;
-
-            if (_isTelemetryActive)
-            {
-                TelemetryData data = _telemetryService.GetCurrentTelemetry();
-
-                string log = "=== Показники заліза ===\r\n\r\n";
-                log += string.Format("CPU Температура:\t{0} °C\r\n", data.CpuTemperature);
-                log += string.Format("CPU Навантаження:\t{0} %\r\n", data.CpuLoad);
-                log += string.Format("CPU Частота:\t\t{0} MHz\r\n\r\n", data.CpuClock);
-
-                log += string.Format("GPU Температура:\t{0} °C\r\n", data.GpuTemperature);
-                log += string.Format("GPU Навантаження:\t{0} %\r\n", data.GpuLoad);
-                log += string.Format("GPU Частота:\t\t{0} MHz\r\n\r\n", data.GpuClock);
-
-                log += string.Format("ОЗП Використання:\t{0} %  ({1:0.0} / {2:0.0} GB)\r\n", data.RamUsagePercent, data.RamUsedGB, data.RamTotalGB);
-                log += string.Format("ОЗП Частота:\t\t{0} MT/s\r\n", data.RamSpeedMts);
-
-                _txtLog.Text = log;
-
-                List<ProcessInfo> topProcs = _taskManager.GetTopProcesses(5);
-                string taskLog = "=== Топ-5 процесів (ОЗП) ===\r\n\r\n";
-                foreach (ProcessInfo pInfo in topProcs)
-                {
-                    taskLog += pInfo.Name + ": \t\t" + (pInfo.RamBytes / 1024 / 1024) + " MB\r\n";
-                }
-                _txtTasks.Text = taskLog;
-            }
-
-            List<AudioSessionInfo> currentSessions = _audioController.GetAudioSessions();
-
-            List<int> pidsToRemove = new List<int>();
-            foreach (int existingPid in _appPanels.Keys)
-            {
-                bool found = false;
-                foreach (AudioSessionInfo session in currentSessions)
-                {
-                    if (session.ProcessId == existingPid)
-                    {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) pidsToRemove.Add(existingPid);
-            }
-
-            foreach (int pid in pidsToRemove)
-            {
-                _pnlApps.Controls.Remove(_appPanels[pid]);
-                _appPanels.Remove(pid);
-            }
-
-            foreach (AudioSessionInfo session in currentSessions)
-            {
-                if (_appPanels.ContainsKey(session.ProcessId))
-                {
-                    Panel p = _appPanels[session.ProcessId];
-                    TrackBar tb = (TrackBar)p.Controls["tb_" + session.ProcessId];
-                    CheckBox chk = (CheckBox)p.Controls["chk_" + session.ProcessId];
-
-                    if (tb != null && chk != null)
-                    {
-                        if (tb.Value != (int)session.Volume || chk.Checked != session.IsMuted)
-                        {
-                            _isUpdatingFromSystem = true;
-                            if (tb.Value != (int)session.Volume) tb.Value = (int)session.Volume;
-                            if (chk.Checked != session.IsMuted) chk.Checked = session.IsMuted;
-                            _isUpdatingFromSystem = false;
-                        }
-                    }
-                }
-                else
-                {
-                    Panel newPanel = CreateAppControlPanel(session);
-                    _appPanels.Add(session.ProcessId, newPanel);
-                    _pnlApps.Controls.Add(newPanel);
-                }
-            }
-        }
-
-        protected override void OnFormClosing(FormClosingEventArgs e)
-        {
-            _timer.Stop();
-            _telemetryService.Stop();
-            _networkMonitor.Stop();
-
-            if (_audioController != null)
-            {
-                _audioController.Dispose();
-            }
-            _trackMonitor?.Dispose();
-            _picAlbumArt?.Image?.Dispose();
-            base.OnFormClosing(e);
-        }
-
-        private async void Form1_Shown(object sender, EventArgs e)
-        {
-            _trackMonitor = new GsmTcTrackMonitor();
-            _trackMonitor.MetadataChanged += TrackMonitor_MetadataChanged;
-            _trackMonitor.ErrorOccurred += TrackMonitor_ErrorOccurred;
-
-            try
-            {
-                await _trackMonitor.StartAsync();
-            }
-            catch (Exception exception)
-            {
-                _lblTrackTitle.Text = "Не вдалося отримати медіасесію";
-                _lblTrackArtist.Text = exception.Message;
-            }
-        }
-
-        private void TrackMonitor_ErrorOccurred(Exception exception)
-        {
-            if (this.IsDisposed || !this.IsHandleCreated)
-            {
-                return;
-            }
-
-            if (this.InvokeRequired)
-            {
-                this.Invoke(new Action<Exception>(TrackMonitor_ErrorOccurred), new object[] { exception });
-                return;
-            }
-
-            _lblTrackArtist.Text = "Помилка: " + exception.GetType().Name;
-        }
-
-        private void TrackMonitor_MetadataChanged(TrackMetadata metadata)
-        {
-            if (this.IsDisposed || !this.IsHandleCreated)
-            {
-                return;
-            }
-
-            if (this.InvokeRequired)
-            {
-                this.Invoke(new Action<TrackMetadata>(TrackMonitor_MetadataChanged), new object[] { metadata });
-                return;
-            }
-
-            _lblTrackTitle.Text = string.IsNullOrWhiteSpace(metadata.Title)
+            _lblTrackTitle.Text = string.IsNullOrWhiteSpace(track.Title)
                 ? "Трек не відтворюється"
-                : metadata.Title;
+                : track.Title;
 
-            _lblTrackArtist.Text = metadata.Artist ?? string.Empty;
+            _lblTrackArtist.Text = track.Artist ?? string.Empty;
 
             Image newImage = null;
 
-            if (metadata.AlbumArt != null && metadata.AlbumArt.Length > 0)
+            if (track.AlbumArt != null && track.AlbumArt.Length > 0)
             {
                 try
                 {
-                    using (MemoryStream stream = new MemoryStream(metadata.AlbumArt))
+                    using (MemoryStream stream = new MemoryStream(track.AlbumArt))
                     using (Image image = Image.FromStream(stream))
                     {
                         newImage = new Bitmap(image);
@@ -656,6 +865,15 @@ namespace WorkstationControlServer
             Image oldImage = _picAlbumArt.Image;
             _picAlbumArt.Image = newImage;
             oldImage?.Dispose();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            _bridge?.Dispose();
+            _serial?.Dispose();
+            _core?.Dispose();
+            _picAlbumArt?.Image?.Dispose();
+            base.OnFormClosing(e);
         }
     }
 }

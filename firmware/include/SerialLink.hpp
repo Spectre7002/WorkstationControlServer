@@ -53,7 +53,11 @@ public:
 
     // Поки користувач тягне ползунок, вхідні vol/apps ігноруються,
     // щоб відлуння з ПК не смикало повзунок під пальцем.
-    void suppressEcho(uint32_t ms);
+    // Вікно довше за цикл опитування ПК (1 с на MasterAudioChanged),
+    // інакше запізнілий пакет відкине повзунок назад після відпускання.
+    static constexpr uint32_t ECHO_SUPPRESS_MS = 800;
+
+    void suppressEcho(uint32_t ms = ECHO_SUPPRESS_MS);
     bool echoSuppressed();
 
     uint32_t txCount();

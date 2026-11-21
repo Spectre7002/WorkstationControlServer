@@ -96,6 +96,7 @@ static char      s_appRowName[MAX_APPS][NAME_LEN + 1];
 static lv_obj_t* s_mediaTitle = nullptr;
 static lv_obj_t* s_mediaArtist = nullptr;
 static lv_obj_t* s_mediaState = nullptr;
+static lv_obj_t* s_mediaToggleLabel = nullptr;
 
 // System
 static lv_obj_t* s_brightSlider = nullptr;
@@ -259,6 +260,24 @@ static void onTabClicked(lv_event_t* e)
 
 static void onMasterSlider(lv_event_t* e)
 {
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if (code == LV_EVENT_PRESSED)
+    {
+        // Палець тільки торкнувся: вже закриваємо вікно відлуння,
+        // щоб перший же пакет з ПК не смикнув повзунок.
+        g_link.suppressEcho();
+        return;
+    }
+
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+    {
+        // Після відпускання ПК ще може прислати запізніле підтвердження,
+        // тому вікно продовжується, а не закривається.
+        g_link.suppressEcho();
+        return;
+    }
+
     if (s_syncing)
     {
         return;
@@ -269,8 +288,7 @@ static void onMasterSlider(lv_event_t* e)
     snprintf(text, sizeof(text), "%d%%", value);
     lv_label_set_text(s_masterLabel, text);
 
-    // Відлуння з ПК не має смикати повзунок під пальцем.
-    g_link.suppressEcho(700);
+    g_link.suppressEcho();
     g_link.sendVolume(value);
 }
 
@@ -290,19 +308,34 @@ static void onMicClicked(lv_event_t* e)
 
 static void onAppSlider(lv_event_t* e)
 {
-    if (s_syncing)
-    {
-        return;
-    }
-
     intptr_t index = (intptr_t)lv_event_get_user_data(e);
     if (index < 0 || index >= MAX_APPS)
     {
         return;
     }
 
+    lv_event_code_t code = lv_event_get_code(e);
+
+    if (code == LV_EVENT_PRESSED)
+    {
+        g_link.suppressEcho();
+        return;
+    }
+
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
+    {
+        // Запізнілий apps з ПК не має повертати повзунок назад.
+        g_link.suppressEcho();
+        return;
+    }
+
+    if (s_syncing)
+    {
+        return;
+    }
+
     int value = (int)lv_slider_get_value((lv_obj_t*)lv_event_get_target(e));
-    g_link.suppressEcho(700);
+    g_link.suppressEcho();
     g_link.sendAppVolume(s_appRowName[index], value);
 }
 
@@ -462,14 +495,15 @@ static void buildDashboard()
     stylePanel(netPanel);
     lv_obj_set_style_pad_all(netPanel, 4, 0);
 
+    // Два окремі рядки: довга IP-адреса згори, ping і країна знизу.
+    // Раніше все було в одному рядку і при довгих IPv6 накладалося.
     s_netLabel = makeLabel(netPanel, &lv_font_ui_20, COL_TEXT);
     lv_label_set_text(s_netLabel, "Мережа: --");
-    lv_obj_set_pos(s_netLabel, 0, 0);
+    lv_obj_set_pos(s_netLabel, 0, -2);
 
     s_netSpeed = makeLabel(netPanel, &lv_font_ui_14, COL_TEXT_DIM);
     lv_label_set_text(s_netSpeed, "");
-    lv_obj_set_pos(s_netSpeed, 24, 0);
-    lv_obj_align(s_netSpeed, LV_ALIGN_TOP_RIGHT, 0, 4);
+    lv_obj_set_pos(s_netSpeed, 0, 20);
 
     s_screen[SCR_DASHBOARD] = scr;
 }
@@ -492,8 +526,11 @@ static void buildAudio()
 
     s_masterSlider = makeSlider(volPanel, SCREEN_W - 16 - 8 - 80);
     lv_obj_set_pos(s_masterSlider, 72, 6);
+    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_PRESSING, nullptr);
     lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_RELEASED, nullptr);
+    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_PRESS_LOST, nullptr);
 
     // Mute / Mic
     s_muteBtn = makeButton(scr, "MUTE", &lv_font_ui_20, COL_PANEL, 58);
@@ -521,6 +558,8 @@ static void buildAudio()
 
     for (int i = 0; i < MAX_APPS; ++i)
     {
+        // Flex-розмітка замість абсолютних координат: ползунок тягнеться,
+        // кнопка M має фіксовану ширину, між ними гарантований відступ.
         lv_obj_t* row = lv_obj_create(list);
         lv_obj_set_size(row, SCREEN_W - 16, 56);
         lv_obj_set_style_bg_color(row, lv_color_hex(COL_PANEL), 0);
@@ -528,22 +567,27 @@ static void buildAudio()
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_radius(row, 10, 0);
         lv_obj_set_style_pad_all(row, 6, 0);
+        lv_obj_set_style_pad_column(row, 12, 0);   // відступ між елементами
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
         lv_obj_t* name = makeLabel(row, &lv_font_ui_14, COL_TEXT);
-        lv_obj_set_width(name, 110);
-        lv_obj_set_pos(name, 0, 4);
+        lv_obj_set_width(name, 104);
         lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
 
-        lv_obj_t* slider = makeSlider(row, 250);
+        lv_obj_t* slider = makeSlider(row, 100);
         lv_obj_set_height(slider, 22);
-        lv_obj_set_pos(slider, 112, 2);
+        lv_obj_set_flex_grow(slider, 1);           // займає весь вільний простір
+        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_PRESSED, (void*)(intptr_t)i);
+        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_PRESSING, (void*)(intptr_t)i);
         lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_VALUE_CHANGED, (void*)(intptr_t)i);
+        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_RELEASED, (void*)(intptr_t)i);
+        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_PRESS_LOST, (void*)(intptr_t)i);
 
         lv_obj_t* mute = lv_btn_create(row);
-        lv_obj_set_size(mute, 48, 44);
-        lv_obj_set_pos(mute, 366, 0);
+        lv_obj_set_size(mute, 52, 44);             // фіксована ширина
         lv_obj_set_style_bg_color(mute, lv_color_hex(COL_PANEL_HI), 0);
         lv_obj_set_style_radius(mute, 8, 0);
         lv_obj_set_style_shadow_width(mute, 0, 0);
@@ -606,6 +650,8 @@ static void buildMedia()
     lv_obj_set_width(toggle, btnW);
     lv_obj_set_pos(toggle, btnW + 8, btnY);
     lv_obj_add_event_cb(toggle, onMediaClicked, LV_EVENT_CLICKED, (void*)"toggle");
+    // Підпис змінюється за станом відтворення в refreshMedia().
+    s_mediaToggleLabel = lv_obj_get_child(toggle, 0);
 
     lv_obj_t* next = makeButton(scr, "ДАЛІ >", &lv_font_ui_20, COL_PANEL, 72);
     lv_obj_set_width(next, btnW);
@@ -836,25 +882,46 @@ static void refreshDashboard()
     if (s_snap.net.valid)
     {
         const NetworkView& n = s_snap.net;
-        if (n.app[0] != '\0')
+
+        // Верхній рядок: IP сервера (може бути довгим IPv6).
+        if (n.ip[0] != '\0')
         {
-            if (n.ping >= 0)
-            {
-                snprintf(text, sizeof(text), "%s  %s  %d мс", n.app, n.country, n.ping);
-            }
-            else
-            {
-                snprintf(text, sizeof(text), "%s  %s", n.app, n.country);
-            }
+            snprintf(text, sizeof(text), "%s", n.ip);
         }
         else
         {
-            snprintf(text, sizeof(text), "Немає активних програм");
+            snprintf(text, sizeof(text), "IP: --");
         }
         setLabelIfChanged(s_netLabel, text);
 
-        snprintf(text, sizeof(text), "%s   ↓ %.1f  ↑ %.1f МБ/с",
-                 n.ip, (double)n.downloadMBps, (double)n.uploadMBps);
+        // Нижній рядок: програма, ping, країна і швидкості.
+        char pingText[24];
+        if (n.ping >= 0)
+        {
+            snprintf(pingText, sizeof(pingText), "%d мс", n.ping);
+        }
+        else
+        {
+            snprintf(pingText, sizeof(pingText), "ping N/A");
+        }
+
+        if (n.app[0] != '\0' && n.country[0] != '\0')
+        {
+            snprintf(text, sizeof(text), "%s · %s · %s · ↓%.1f ↑%.1f МБ/с",
+                     n.app, n.country, pingText,
+                     (double)n.downloadMBps, (double)n.uploadMBps);
+        }
+        else if (n.app[0] != '\0')
+        {
+            snprintf(text, sizeof(text), "%s · %s · ↓%.1f ↑%.1f МБ/с",
+                     n.app, pingText,
+                     (double)n.downloadMBps, (double)n.uploadMBps);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "%s · ↓%.1f ↑%.1f МБ/с",
+                     pingText, (double)n.downloadMBps, (double)n.uploadMBps);
+        }
         setLabelIfChanged(s_netSpeed, text);
     }
 }
@@ -952,13 +1019,15 @@ static void refreshMedia()
 
     if (s_snap.media.playing)
     {
-        lv_label_set_text(s_mediaState, "ГРАЄ");
+        setLabelIfChanged(s_mediaState, "ГРАЄ");
         lv_obj_set_style_text_color(s_mediaState, lv_color_hex(COL_OK), 0);
+        setLabelIfChanged(s_mediaToggleLabel, "ПАУЗА");
     }
     else
     {
-        lv_label_set_text(s_mediaState, "ПАУЗА");
+        setLabelIfChanged(s_mediaState, "ПАУЗА");
         lv_obj_set_style_text_color(s_mediaState, lv_color_hex(COL_TEXT_DIM), 0);
+        setLabelIfChanged(s_mediaToggleLabel, "ПУСК");
     }
 }
 
