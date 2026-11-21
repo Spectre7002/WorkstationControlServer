@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 
@@ -28,9 +28,9 @@ namespace WorkstationControlServer.ProcessManagement
         public List<ProcessInfo> GetTopProcesses(int count)
         {
             List<ProcessInfo> topProcesses = new List<ProcessInfo>();
+            Process[] allProcs = Process.GetProcesses();
             try
             {
-                Process[] allProcs = Process.GetProcesses();
                 Array.Sort(allProcs, new ProcessRamComparer());
 
                 int added = 0;
@@ -50,6 +50,13 @@ namespace WorkstationControlServer.ProcessManagement
                 }
             }
             catch (Exception ex) { Console.WriteLine("Помилка TaskManager: " + ex.Message); }
+            finally
+            {
+                for (int i = 0; i < allProcs.Length; i++)
+                {
+                    allProcs[i].Dispose();
+                }
+            }
 
             return topProcesses;
         }
@@ -58,8 +65,10 @@ namespace WorkstationControlServer.ProcessManagement
         {
             try
             {
-                Process p = Process.GetProcessById(pid);
-                p.Kill();
+                using (Process p = Process.GetProcessById(pid))
+                {
+                    p.Kill();
+                }
             }
             catch (Exception ex) { Console.WriteLine("Помилка завершення процесу: " + ex.Message); }
         }

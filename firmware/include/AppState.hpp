@@ -14,7 +14,15 @@ static constexpr size_t   TITLE_LEN      = 200;
 static constexpr size_t   ARTIST_LEN     = 120;
 static constexpr size_t   IP_LEN         = 48;
 static constexpr size_t   COUNTRY_LEN    = 32;
-static constexpr size_t   PROFILE_LEN    = 16;
+static constexpr size_t   PROFILE_LEN    = 64;
+static constexpr size_t   PROFILE_TAG_LEN = 8;
+
+// Обкладинка 80x80 RGB565: 12800 байт. Буфер живе в PSRAM і виділяється
+// один раз при старті, а не на кожен трек.
+static constexpr uint16_t ART_SIZE      = 80;
+static constexpr size_t   ART_RAW_BYTES = (size_t)ART_SIZE * ART_SIZE * 2;
+
+static constexpr size_t   TIME_LEN = 8;
 
 struct TelemetryView
 {
@@ -22,14 +30,19 @@ struct TelemetryView
     int   cpuTemp = 0;
     int   cpuLoad = 0;
     int   cpuClk = 0;
+    // -1 означає "датчика потужності немає": ESP не показує вати.
+    int   cpuPower = -1;
     int   gpuTemp = 0;
     int   gpuLoad = 0;
     int   gpuClk = 0;
+    int   gpuPower = -1;
     bool  gpuEstimated = false;
     int   ramPct = 0;
     float ramUsed = 0.0f;
     float ramTotal = 0.0f;
     int   ramMts = 0;
+    // "HH:mm" з ПК. Порожній рядок - локальний годинник плати.
+    char  time[TIME_LEN + 1] = { 0 };
 };
 
 struct NetworkView
@@ -64,6 +77,8 @@ struct MediaView
     char  title[TITLE_LEN + 1] = { 0 };
     char  artist[ARTIST_LEN + 1] = { 0 };
     bool  playing = false;
+    // Номер обкладинки з поля art. 0 - обкладинки немає.
+    int   artId = 0;
 };
 
 struct ProcessView
@@ -77,6 +92,8 @@ struct AppSnapshot
 {
     bool           pcOnline = false;
     char           profile[PROFILE_LEN + 1] = { 0 };
+    char           profileTag[PROFILE_TAG_LEN + 1] = { 0 };
+    bool           autoSwitch = true;
     TelemetryView  tele;
     NetworkView    net;
     AudioView      audio;
@@ -85,6 +102,9 @@ struct AppSnapshot
     MediaView      media;
     ProcessView    procs[MAX_PROCS];
     uint8_t        procCount = 0;
+    // Номер обкладинки, яку повністю прийнято і можна показувати.
+    int            artReady = 0;
+    bool           artHasPixels = false;
     uint32_t       rxLines = 0;
     char           lastError[64] = { 0 };
 };
@@ -100,14 +120,30 @@ public:
     void setNetwork(const NetworkView& view);
     void setAudio(int volume, bool muted, bool micMuted);
     void setApps(const AppAudioView* apps, uint8_t count);
-    void setMedia(const char* title, const char* artist, bool playing);
-    void setProfile(const char* profile);
+    void setMedia(const char* title, const char* artist, bool playing, int artId);
+    void setProfile(const char* profile, const char* tag, bool autoSwitch);
     void setProcesses(const ProcessView* procs, uint8_t count);
     void setLastError(const char* text);
     void clearLastError();
 
+    // Обкладинка. beginArt виділяє буфер у PSRAM і готує приймання;
+    // appendArt копіює шматок за індексом, commitArt робить зображення
+    // доступним для UI. Якщо id не збігається з поточним - шматок
+    // відкидається: недописана обкладинка не має потрапити на екран.
+    bool beginArt(int id, int width, int height);
+    bool appendArt(int id, int index, int total, const uint8_t* data, size_t len);
+    void commitArt(int id, int total);
+    void abortArt(int id);
+    void clearArt();
+
     // Читання з боку UI.
     void snapshot(AppSnapshot* out);
+
+    // Прямий доступ до готових пікселів: копіювати 12.8 КБ у знімок
+    // на кожен тик UI немає сенсу, тому UI читає буфер за тим самим
+    // номером artReady і малює з нього.
+    bool copyArtPixels(int id, uint8_t* out, size_t outSize);
+
     bool pcOnline();
     uint32_t millisSincePcRx();
 
@@ -116,6 +152,13 @@ private:
     AppSnapshot       _data;
     uint32_t          _lastRxMs = 0;
     bool              _everRx = false;
+
+    uint8_t* _artBuffer = nullptr;
+    size_t   _artBufferSize = 0;
+    int      _artPendingId = 0;
+    int      _artPendingTotal = 0;
+    int      _artChunks = 0;
+    size_t   _artWritten = 0;
 
     void lock();
     void unlock();

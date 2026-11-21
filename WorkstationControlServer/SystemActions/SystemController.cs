@@ -16,6 +16,7 @@ namespace WorkstationControlServer.SystemActions
         private const uint WM_SYSCOMMAND = 0x0112;
         private const int SC_MONITORPOWER = 0xF170;
         private const int MONITOR_OFF = 2;
+        private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
 
         public void LockPC()
         {
@@ -23,9 +24,9 @@ namespace WorkstationControlServer.SystemActions
             catch (Exception ex) { Console.WriteLine(ex.Message); }
         }
 
-        public void TurnOffMonitor(IntPtr formHandle)
+        public void TurnOffMonitor()
         {
-            try { SendMessage(formHandle, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_OFF); }
+            try { SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, (IntPtr)SC_MONITORPOWER, (IntPtr)MONITOR_OFF); }
             catch (Exception ex) { Console.WriteLine(ex.Message); }
         }
 

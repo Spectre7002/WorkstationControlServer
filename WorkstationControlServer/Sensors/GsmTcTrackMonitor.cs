@@ -8,7 +8,7 @@ using Windows.Storage.Streams;
 
 namespace WorkstationControlServer.Sensors
 {
-    public sealed record TrackMetadata(string Title, string Artist, byte[] AlbumArt);
+    public sealed record TrackState(string Title, string Artist, byte[]? AlbumArt, bool IsPlaying);
 
     public sealed class GsmTcTrackMonitor : IDisposable
     {
@@ -20,7 +20,7 @@ namespace WorkstationControlServer.Sensors
         private int _requestId;
         private bool _disposed;
 
-        public event Action<TrackMetadata>? MetadataChanged;
+        public event Action<TrackState>? TrackChanged;
         public event Action<Exception>? ErrorOccurred;
 
         public async Task StartAsync()
@@ -76,6 +76,7 @@ namespace WorkstationControlServer.Sensors
             if (_session != null)
             {
                 _session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                _session.PlaybackInfoChanged -= OnPlaybackInfoChanged;
             }
 
             _session = _manager.GetCurrentSession();
@@ -83,12 +84,13 @@ namespace WorkstationControlServer.Sensors
             if (_session == null)
             {
                 Publish(
-                    new TrackMetadata(string.Empty, string.Empty, null),
+                    new TrackState(string.Empty, string.Empty, null, false),
                     requestId);
                 return;
             }
 
             _session.MediaPropertiesChanged += OnMediaPropertiesChanged;
+            _session.PlaybackInfoChanged += OnPlaybackInfoChanged;
             _ = PublishMetadataAsync(_session);
         }
 
@@ -105,6 +107,13 @@ namespace WorkstationControlServer.Sensors
             {
                 _ = PublishMetadataAsync(_session);
             }
+        }
+
+        private void OnPlaybackInfoChanged(
+            GlobalSystemMediaTransportControlsSession sender,
+            PlaybackInfoChangedEventArgs args)
+        {
+            Dispatch(OnMediaPropertiesChangedCallback);
         }
 
         private async Task PublishMetadataAsync(
@@ -135,10 +144,11 @@ namespace WorkstationControlServer.Sensors
                 if (IsCurrentRequest(session, requestId))
                 {
                     Publish(
-                        new TrackMetadata(
+                        new TrackState(
                             properties.Title ?? string.Empty,
                             properties.Artist ?? string.Empty,
-                            albumArt),
+                            albumArt,
+                            IsPlaying(session)),
                         requestId);
                 }
             }
@@ -148,6 +158,19 @@ namespace WorkstationControlServer.Sensors
                 {
                     PublishError(exception);
                 }
+            }
+        }
+
+        private static bool IsPlaying(GlobalSystemMediaTransportControlsSession session)
+        {
+            try
+            {
+                return session.GetPlaybackInfo().PlaybackStatus
+                    == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -191,7 +214,7 @@ namespace WorkstationControlServer.Sensors
             }
         }
 
-        private void Publish(TrackMetadata metadata, int requestId)
+        private void Publish(TrackState metadata, int requestId)
         {
             PublishState state = new PublishState(this, metadata, requestId);
             Dispatch(state.Execute);
@@ -200,10 +223,10 @@ namespace WorkstationControlServer.Sensors
         private class PublishState
         {
             private readonly GsmTcTrackMonitor _owner;
-            private readonly TrackMetadata _metadata;
+            private readonly TrackState _metadata;
             private readonly int _requestId;
 
-            public PublishState(GsmTcTrackMonitor owner, TrackMetadata metadata, int requestId)
+            public PublishState(GsmTcTrackMonitor owner, TrackState metadata, int requestId)
             {
                 _owner = owner;
                 _metadata = metadata;
@@ -214,7 +237,7 @@ namespace WorkstationControlServer.Sensors
             {
                 if (!_owner._disposed && _requestId == Volatile.Read(ref _owner._requestId))
                 {
-                    _owner.MetadataChanged?.Invoke(_metadata);
+                    _owner.TrackChanged?.Invoke(_metadata);
                 }
             }
         }
@@ -283,6 +306,7 @@ namespace WorkstationControlServer.Sensors
             if (_session != null)
             {
                 _session.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+                _session.PlaybackInfoChanged -= OnPlaybackInfoChanged;
             }
         }
     }

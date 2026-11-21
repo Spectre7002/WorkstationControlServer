@@ -1,17 +1,16 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Collections.Generic;
 
 namespace WorkstationControlServer.Audio
 {
     public delegate void AudioStateChangedHandler(float volume, bool isMuted);
     public delegate void MicStateChangedHandler(bool isMuted);
 
-    // Клас для зберігання інформації про аудіосесію (окрему програму)
+    // Клас для зберігання інформації про аудіосесію (одна програма, може мати кілька сесій)
     public class AudioSessionInfo
     {
-        public int ProcessId;
         public string ProcessName;
         public float Volume;
         public bool IsMuted;
@@ -31,6 +30,19 @@ namespace WorkstationControlServer.Audio
         {
             int NotImpl1();
             int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+            int NotImpl2();
+            int RegisterEndpointNotificationCallback(IMMNotificationClient pClient);
+            int UnregisterEndpointNotificationCallback(IMMNotificationClient pClient);
+        }
+
+        [Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IMMNotificationClient
+        {
+            int OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string pwstrDeviceId, int dwNewState);
+            int OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string pwstrDeviceId);
+            int OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string pwstrDeviceId);
+            int OnDefaultDeviceChanged(int flow, int role, [MarshalAs(UnmanagedType.LPWStr)] string pwstrDefaultDeviceId);
+            int OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string pwstrDeviceId, IntPtr pkey);
         }
 
         [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -144,50 +156,224 @@ namespace WorkstationControlServer.Audio
             }
         }
 
+        // Сповіщення Windows про зміну пристрою за замовчуванням (навушники, HDMI).
+        // Приходить на COM-потоці, тому лише виставляє прапорець: об'єкти перестворюються на UI-потоці.
+        private class AudioDeviceCallback : IMMNotificationClient
+        {
+            private readonly AudioController _parent;
+
+            public AudioDeviceCallback(AudioController parent)
+            {
+                _parent = parent;
+            }
+
+            public int OnDeviceStateChanged(string pwstrDeviceId, int dwNewState) { return 0; }
+
+            public int OnDeviceAdded(string pwstrDeviceId) { return 0; }
+
+            public int OnDeviceRemoved(string pwstrDeviceId) { return 0; }
+
+            public int OnDefaultDeviceChanged(int flow, int role, string pwstrDefaultDeviceId)
+            {
+                _parent._devicesChanged = true;
+                return 0;
+            }
+
+            public int OnPropertyValueChanged(string pwstrDeviceId, IntPtr pkey) { return 0; }
+        }
+
+        private IMMDeviceEnumerator _enumerator;
+        private AudioDeviceCallback _enumeratorCallback;
+        private volatile bool _devicesChanged = true;
+
+        private IMMDevice _renderDevice;
         private IAudioEndpointVolume _renderVolumeObject;
-        private IAudioEndpointVolume _captureVolumeObject;
         private AudioVolumeCallback _renderCallback;
+        private IAudioSessionManager2 _sessionManager;
+
+        private IMMDevice _captureDevice;
+        private IAudioEndpointVolume _captureVolumeObject;
         private AudioVolumeCallback _captureCallback;
 
         public AudioController()
         {
-            _renderVolumeObject = GetEndpointVolume(0);
-            if (_renderVolumeObject != null)
+            EnsureDevices();
+        }
+
+        // Перестворює об'єкти, якщо змінився пристрій за замовчуванням або це перший виклик
+        private void EnsureDevices()
+        {
+            if (_enumerator == null)
             {
-                _renderCallback = new AudioVolumeCallback(this, false);
-                _renderVolumeObject.RegisterControlChangeNotify(_renderCallback);
+                try
+                {
+                    Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
+                    _enumerator = (IMMDeviceEnumerator)Activator.CreateInstance(enumType);
+                    _enumeratorCallback = new AudioDeviceCallback(this);
+                    _enumerator.RegisterEndpointNotificationCallback(_enumeratorCallback);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("Помилка доступу до аудіо: " + ex.Message);
+                    return;
+                }
             }
 
-            _captureVolumeObject = GetEndpointVolume(1);
-            if (_captureVolumeObject != null)
+            if (!_devicesChanged)
             {
-                _captureCallback = new AudioVolumeCallback(this, true);
-                _captureVolumeObject.RegisterControlChangeNotify(_captureCallback);
+                return;
+            }
+
+            _devicesChanged = false;
+            ReleaseRenderObjects();
+            ReleaseCaptureObjects();
+
+            _renderDevice = GetDefaultDevice(0);
+            if (_renderDevice != null)
+            {
+                _renderVolumeObject = ActivateVolume(_renderDevice);
+                if (_renderVolumeObject != null)
+                {
+                    _renderCallback = new AudioVolumeCallback(this, false);
+                    _renderVolumeObject.RegisterControlChangeNotify(_renderCallback);
+                }
+
+                _sessionManager = ActivateSessionManager(_renderDevice);
+            }
+
+            _captureDevice = GetDefaultDevice(1);
+            if (_captureDevice != null)
+            {
+                _captureVolumeObject = ActivateVolume(_captureDevice);
+                if (_captureVolumeObject != null)
+                {
+                    _captureCallback = new AudioVolumeCallback(this, true);
+                    _captureVolumeObject.RegisterControlChangeNotify(_captureCallback);
+                }
             }
         }
 
-        private IAudioEndpointVolume GetEndpointVolume(int dataFlow)
+        private IMMDevice GetDefaultDevice(int dataFlow)
         {
             try
             {
-                Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
-                object enumeratorObject = Activator.CreateInstance(enumType);
-                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)enumeratorObject;
+                if (_enumerator == null)
+                {
+                    return null;
+                }
 
-                IMMDevice device = null;
-                enumerator.GetDefaultAudioEndpoint(dataFlow, 1, out device);
+                IMMDevice device;
+                if (_enumerator.GetDefaultAudioEndpoint(dataFlow, 1, out device) == 0)
+                {
+                    return device;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Помилка доступу до аудіо: " + ex.Message);
+            }
 
+            return null;
+        }
+
+        private static IAudioEndpointVolume ActivateVolume(IMMDevice device)
+        {
+            try
+            {
                 Guid iidVolume = typeof(IAudioEndpointVolume).GUID;
                 IntPtr ptrVolume = IntPtr.Zero;
-                device.Activate(ref iidVolume, 23, IntPtr.Zero, out ptrVolume);
+                if (device.Activate(ref iidVolume, 23, IntPtr.Zero, out ptrVolume) != 0 || ptrVolume == IntPtr.Zero)
+                {
+                    return null;
+                }
 
-                return (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(ptrVolume);
+                try
+                {
+                    return (IAudioEndpointVolume)Marshal.GetObjectForIUnknown(ptrVolume);
+                }
+                finally
+                {
+                    Marshal.Release(ptrVolume);
+                }
             }
             catch (Exception ex)
             {
                 Console.WriteLine("Помилка доступу до аудіо: " + ex.Message);
                 return null;
             }
+        }
+
+        private static IAudioSessionManager2 ActivateSessionManager(IMMDevice device)
+        {
+            try
+            {
+                Guid iidManager = typeof(IAudioSessionManager2).GUID;
+                IntPtr ptrManager = IntPtr.Zero;
+                if (device.Activate(ref iidManager, 23, IntPtr.Zero, out ptrManager) != 0 || ptrManager == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return (IAudioSessionManager2)Marshal.GetObjectForIUnknown(ptrManager);
+                }
+                finally
+                {
+                    Marshal.Release(ptrManager);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Помилка доступу до аудіо: " + ex.Message);
+                return null;
+            }
+        }
+
+        private static void ReleaseCom(object comObject)
+        {
+            if (comObject != null)
+            {
+                Marshal.ReleaseComObject(comObject);
+            }
+        }
+
+        private void ReleaseRenderObjects()
+        {
+            if (_renderVolumeObject != null)
+            {
+                if (_renderCallback != null)
+                {
+                    try { _renderVolumeObject.UnregisterControlChangeNotify(_renderCallback); }
+                    catch { /* пристрій уже зник */ }
+                }
+                ReleaseCom(_renderVolumeObject);
+            }
+            ReleaseCom(_sessionManager);
+            ReleaseCom(_renderDevice);
+
+            _renderVolumeObject = null;
+            _renderCallback = null;
+            _sessionManager = null;
+            _renderDevice = null;
+        }
+
+        private void ReleaseCaptureObjects()
+        {
+            if (_captureVolumeObject != null)
+            {
+                if (_captureCallback != null)
+                {
+                    try { _captureVolumeObject.UnregisterControlChangeNotify(_captureCallback); }
+                    catch { /* пристрій уже зник */ }
+                }
+                ReleaseCom(_captureVolumeObject);
+            }
+            ReleaseCom(_captureDevice);
+
+            _captureVolumeObject = null;
+            _captureCallback = null;
+            _captureDevice = null;
         }
 
         internal void RaiseAudioStateChanged(float volume, bool isMuted)
@@ -208,6 +394,7 @@ namespace WorkstationControlServer.Audio
             if (levelPercent > 100f) levelPercent = 100f;
             try
             {
+                EnsureDevices();
                 if (_renderVolumeObject != null)
                 {
                     _renderVolumeObject.SetMasterVolumeLevelScalar(levelPercent / 100f, IntPtr.Zero);
@@ -220,11 +407,14 @@ namespace WorkstationControlServer.Audio
         {
             try
             {
+                EnsureDevices();
                 if (_renderVolumeObject != null)
                 {
                     float scalar;
-                    _renderVolumeObject.GetMasterVolumeLevelScalar(out scalar);
-                    return scalar * 100f;
+                    if (_renderVolumeObject.GetMasterVolumeLevelScalar(out scalar) == 0)
+                    {
+                        return scalar * 100f;
+                    }
                 }
             }
             catch (Exception ex) { Console.WriteLine(ex.Message); }
@@ -235,6 +425,7 @@ namespace WorkstationControlServer.Audio
         {
             try
             {
+                EnsureDevices();
                 if (_renderVolumeObject != null) _renderVolumeObject.SetMute(mute, IntPtr.Zero);
             }
             catch (Exception ex) { Console.WriteLine(ex.Message); }
@@ -244,11 +435,14 @@ namespace WorkstationControlServer.Audio
         {
             try
             {
+                EnsureDevices();
                 if (_renderVolumeObject != null)
                 {
                     bool isMuted;
-                    _renderVolumeObject.GetMute(out isMuted);
-                    return isMuted;
+                    if (_renderVolumeObject.GetMute(out isMuted) == 0)
+                    {
+                        return isMuted;
+                    }
                 }
             }
             catch (Exception ex) { Console.WriteLine(ex.Message); }
@@ -259,6 +453,7 @@ namespace WorkstationControlServer.Audio
         {
             try
             {
+                EnsureDevices();
                 if (_captureVolumeObject != null)
                 {
                     _captureVolumeObject.SetMute(mute, IntPtr.Zero);
@@ -271,11 +466,14 @@ namespace WorkstationControlServer.Audio
         {
             try
             {
+                EnsureDevices();
                 if (_captureVolumeObject != null)
                 {
                     bool isMuted;
-                    _captureVolumeObject.GetMute(out isMuted);
-                    return isMuted;
+                    if (_captureVolumeObject.GetMute(out isMuted) == 0)
+                    {
+                        return isMuted;
+                    }
                 }
             }
             catch (Exception ex) { Console.WriteLine(ex.Message); }
@@ -284,198 +482,175 @@ namespace WorkstationControlServer.Audio
 
         // --- Керування звуком окремих програм ---
 
-        // Отримання списку всіх активних програм, що видають звук
-        public List<AudioSessionInfo> GetAudioSessions()
+        // Отримання списку активних програм, що видають звук (сесії одного процесу згруповані)
+        public List<AudioSessionInfo> GetAppSessions()
         {
             List<AudioSessionInfo> list = new List<AudioSessionInfo>();
-            try
+
+            ForEachSession((processName, volumeControl) =>
             {
-                Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
-                object enumeratorObject = Activator.CreateInstance(enumType);
-                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)enumeratorObject;
-
-                IMMDevice device = null;
-                enumerator.GetDefaultAudioEndpoint(0, 1, out device);
-
-                Guid iidManager = typeof(IAudioSessionManager2).GUID;
-                IntPtr ptrManager = IntPtr.Zero;
-                device.Activate(ref iidManager, 23, IntPtr.Zero, out ptrManager);
-                IAudioSessionManager2 manager = (IAudioSessionManager2)Marshal.GetObjectForIUnknown(ptrManager);
-
-                IAudioSessionEnumerator sessionEnum;
-                manager.GetSessionEnumerator(out sessionEnum);
-
-                int count;
-                sessionEnum.GetCount(out count);
-
-                for (int i = 0; i < count; i++)
+                float vol;
+                bool isMuted;
+                if (volumeControl.GetMasterVolume(out vol) != 0 || volumeControl.GetMute(out isMuted) != 0)
                 {
-                    IAudioSessionControl control;
-                    sessionEnum.GetSession(i, out control);
-                    IAudioSessionControl2 control2 = control as IAudioSessionControl2;
+                    return;
+                }
 
-                    if (control2 != null)
+                foreach (AudioSessionInfo session in list)
+                {
+                    if (string.Equals(session.ProcessName, processName, StringComparison.OrdinalIgnoreCase))
                     {
-                        uint pid;
-                        control2.GetProcessId(out pid);
-
-                        if (pid > 0)
-                        {
-                            try
-                            {
-                                Process p = Process.GetProcessById((int)pid);
-                                ISimpleAudioVolume volume = control2 as ISimpleAudioVolume;
-                                if (volume != null)
-                                {
-                                    float vol;
-                                    volume.GetMasterVolume(out vol);
-                                    bool isMuted;
-                                    volume.GetMute(out isMuted);
-
-                                    AudioSessionInfo info = new AudioSessionInfo();
-                                    info.ProcessId = (int)pid;
-                                    info.ProcessName = p.ProcessName;
-                                    info.Volume = vol * 100f;
-                                    info.IsMuted = isMuted;
-
-                                    list.Add(info);
-                                }
-                            }
-                            catch
-                            {
-                                // Процес міг завершитись
-                            }
-                        }
+                        // Кілька сесій (вкладки Chrome) показуємо як одну програму:
+                        // беремо максимум, mute — лише якщо заглушені всі
+                        session.Volume = Math.Max(session.Volume, vol * 100f);
+                        session.IsMuted = session.IsMuted && isMuted;
+                        return;
                     }
                 }
-            }
-            catch (Exception ex) { Console.WriteLine("Помилка отримання сесій: " + ex.Message); }
+
+                AudioSessionInfo info = new AudioSessionInfo();
+                info.ProcessName = processName;
+                info.Volume = vol * 100f;
+                info.IsMuted = isMuted;
+                list.Add(info);
+            });
+
             return list;
         }
 
-        // Встановити гучність за ID процесу (надійніше ніж за назвою)
-        public void SetApplicationVolume(int processId, float levelPercent)
+        public void SetApplicationVolume(string processName, float levelPercent)
         {
             if (levelPercent < 0f) levelPercent = 0f;
             if (levelPercent > 100f) levelPercent = 100f;
 
+            ForEachSession((name, volumeControl) =>
+            {
+                if (string.Equals(name, processName, StringComparison.OrdinalIgnoreCase))
+                {
+                    volumeControl.SetMasterVolume(levelPercent / 100f, IntPtr.Zero);
+                }
+            });
+        }
+
+        public void SetApplicationMute(string processName, bool mute)
+        {
+            ForEachSession((name, volumeControl) =>
+            {
+                if (string.Equals(name, processName, StringComparison.OrdinalIgnoreCase))
+                {
+                    volumeControl.SetMute(mute, IntPtr.Zero);
+                }
+            });
+        }
+
+        private void ForEachSession(Action<string, ISimpleAudioVolume> action)
+        {
+            EnsureDevices();
+
+            if (_sessionManager == null)
+            {
+                return;
+            }
+
+            IAudioSessionEnumerator sessionEnumerator = null;
             try
             {
-                Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
-                object enumeratorObject = Activator.CreateInstance(enumType);
-                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)enumeratorObject;
-
-                IMMDevice device = null;
-                enumerator.GetDefaultAudioEndpoint(0, 1, out device);
-
-                Guid iidManager = typeof(IAudioSessionManager2).GUID;
-                IntPtr ptrManager = IntPtr.Zero;
-                device.Activate(ref iidManager, 23, IntPtr.Zero, out ptrManager);
-                IAudioSessionManager2 manager = (IAudioSessionManager2)Marshal.GetObjectForIUnknown(ptrManager);
-
-                IAudioSessionEnumerator sessionEnum;
-                manager.GetSessionEnumerator(out sessionEnum);
+                if (_sessionManager.GetSessionEnumerator(out sessionEnumerator) != 0 || sessionEnumerator == null)
+                {
+                    return;
+                }
 
                 int count;
-                sessionEnum.GetCount(out count);
+                if (sessionEnumerator.GetCount(out count) != 0)
+                {
+                    return;
+                }
 
                 for (int i = 0; i < count; i++)
                 {
-                    IAudioSessionControl control;
-                    sessionEnum.GetSession(i, out control);
-                    IAudioSessionControl2 control2 = control as IAudioSessionControl2;
-
-                    if (control2 != null)
+                    IAudioSessionControl control = null;
+                    try
                     {
-                        uint pid;
-                        control2.GetProcessId(out pid);
-
-                        if (pid == processId)
+                        if (sessionEnumerator.GetSession(i, out control) != 0 || control == null)
                         {
-                            ISimpleAudioVolume volume = control2 as ISimpleAudioVolume;
-                            if (volume != null)
-                            {
-                                volume.SetMasterVolume(levelPercent / 100f, IntPtr.Zero);
-                                break;
-                            }
+                            continue;
                         }
+
+                        IAudioSessionControl2 control2 = control as IAudioSessionControl2;
+                        if (control2 == null)
+                        {
+                            continue;
+                        }
+
+                        uint pid;
+                        if (control2.GetProcessId(out pid) != 0 || pid == 0)
+                        {
+                            continue;
+                        }
+
+                        string processName = GetProcessName((int)pid);
+                        if (processName == null)
+                        {
+                            continue;
+                        }
+
+                        ISimpleAudioVolume volumeControl = control2 as ISimpleAudioVolume;
+                        if (volumeControl != null)
+                        {
+                            action(processName, volumeControl);
+                        }
+                    }
+                    catch
+                    {
+                        // Сесія могла завершитись під час переліку
+                    }
+                    finally
+                    {
+                        ReleaseCom(control);
                     }
                 }
             }
-            catch (Exception ex) { Console.WriteLine("Помилка встановлення гучності App: " + ex.Message); }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Помилка роботи з аудіосесіями: " + ex.Message);
+            }
+            finally
+            {
+                ReleaseCom(sessionEnumerator);
+            }
         }
 
-        // Встановити Mute за ID процесу
-        public void SetApplicationMute(int processId, bool mute)
+        private static string GetProcessName(int pid)
         {
             try
             {
-                Type enumType = Type.GetTypeFromCLSID(new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"));
-                object enumeratorObject = Activator.CreateInstance(enumType);
-                IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)enumeratorObject;
-
-                IMMDevice device = null;
-                enumerator.GetDefaultAudioEndpoint(0, 1, out device);
-
-                Guid iidManager = typeof(IAudioSessionManager2).GUID;
-                IntPtr ptrManager = IntPtr.Zero;
-                device.Activate(ref iidManager, 23, IntPtr.Zero, out ptrManager);
-                IAudioSessionManager2 manager = (IAudioSessionManager2)Marshal.GetObjectForIUnknown(ptrManager);
-
-                IAudioSessionEnumerator sessionEnum;
-                manager.GetSessionEnumerator(out sessionEnum);
-
-                int count;
-                sessionEnum.GetCount(out count);
-
-                for (int i = 0; i < count; i++)
+                using (Process process = Process.GetProcessById(pid))
                 {
-                    IAudioSessionControl control;
-                    sessionEnum.GetSession(i, out control);
-                    IAudioSessionControl2 control2 = control as IAudioSessionControl2;
-
-                    if (control2 != null)
-                    {
-                        uint pid;
-                        control2.GetProcessId(out pid);
-
-                        if (pid == processId)
-                        {
-                            ISimpleAudioVolume volume = control2 as ISimpleAudioVolume;
-                            if (volume != null)
-                            {
-                                volume.SetMute(mute, IntPtr.Zero);
-                                break;
-                            }
-                        }
-                    }
+                    return process.ProcessName;
                 }
             }
-            catch (Exception ex) { Console.WriteLine("Помилка встановлення Mute App: " + ex.Message); }
+            catch
+            {
+                return null;
+            }
         }
 
         public void Dispose()
         {
-            if (_renderVolumeObject != null)
-            {
-                if (_renderCallback != null)
-                {
-                    _renderVolumeObject.UnregisterControlChangeNotify(_renderCallback);
-                    _renderCallback = null;
-                }
-                Marshal.ReleaseComObject(_renderVolumeObject);
-                _renderVolumeObject = null;
-            }
+            ReleaseRenderObjects();
+            ReleaseCaptureObjects();
 
-            if (_captureVolumeObject != null)
+            if (_enumerator != null)
             {
-                if (_captureCallback != null)
+                if (_enumeratorCallback != null)
                 {
-                    _captureVolumeObject.UnregisterControlChangeNotify(_captureCallback);
-                    _captureCallback = null;
+                    try { _enumerator.UnregisterEndpointNotificationCallback(_enumeratorCallback); }
+                    catch { /* enumerator уже зник */ }
                 }
-                Marshal.ReleaseComObject(_captureVolumeObject);
-                _captureVolumeObject = null;
+
+                ReleaseCom(_enumerator);
+                _enumerator = null;
+                _enumeratorCallback = null;
             }
         }
     }

@@ -2,3 +2,11 @@
 bin/
 obj/
 *.user
+
+# Файловий лог програми (Core/Logger.cs)
+logs/
+WorkstationControlServer/logs/
+
+# Сміття інструментів
+node_modules/
+__pycache__/

@@ -6,6 +6,67 @@
 
 #include "AppSerial.hpp"
 
+// Мінімальний base64-декодер: обкладинка приходить шматками по 512 байт,
+// повний декодер із таблицями тут зайвий.
+static int base64Value(char ch)
+{
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+    return -1;
+}
+
+static size_t base64Decode(const char* src, uint8_t* dst, size_t dstSize)
+{
+    if (src == nullptr || dst == nullptr || dstSize == 0)
+    {
+        return 0;
+    }
+
+    size_t out = 0;
+    int buffer = 0;
+    int bits = 0;
+
+    for (size_t i = 0; src[i] != '\0'; ++i)
+    {
+        char ch = src[i];
+        if (ch == '=')
+        {
+            break;
+        }
+
+        int value = base64Value(ch);
+        if (value < 0)
+        {
+            // Пробіли й переводи рядків у base64 допустимі, решта - помилка.
+            if (ch == ' ' || ch == '\r' || ch == '\n' || ch == '\t')
+            {
+                continue;
+            }
+
+            return 0;
+        }
+
+        buffer = (buffer << 6) | value;
+        bits += 6;
+
+        if (bits >= 8)
+        {
+            bits -= 8;
+            if (out >= dstSize)
+            {
+                return 0;
+            }
+
+            dst[out++] = (uint8_t)((buffer >> bits) & 0xFF);
+        }
+    }
+
+    return out;
+}
+
 // Найменування програм і дії приходять з UI, але екранування все одно
 // потрібне: лапка або зворотна скісна риска в імені зламала б JSON.
 static void escapeJson(char* dst, size_t dstSize, const char* src)
@@ -192,10 +253,20 @@ void SerialLink::handleLine(const char* line)
         view.cpuLoad = cpu["load"] | 0;
         view.cpuClk = cpu["clk"] | 0;
 
+        // Потужність: null або -1 означає "датчика немає", і ESP не
+        // показує вати. json.is() відрізняє null від 0 Вт.
+        JsonVariant cpuPower = cpu["p"];
+        view.cpuPower = cpuPower.is<int>() ? cpuPower.as<int>() : -1;
+
         view.gpuTemp = gpu["temp"] | 0;
         view.gpuLoad = gpu["load"] | 0;
         view.gpuClk = gpu["clk"] | 0;
         view.gpuEstimated = (gpu["est"] | 0) != 0;
+
+        JsonVariant gpuPower = gpu["p"];
+        view.gpuPower = gpuPower.is<int>() ? gpuPower.as<int>() : -1;
+
+        copyUtf8(view.time, sizeof(view.time), doc["time"] | "");
 
         view.ramPct = ram["pct"] | 0;
         view.ramUsed = ram["used"] | 0.0f;
@@ -301,16 +372,88 @@ void SerialLink::handleLine(const char* line)
 
         if (_state != nullptr)
         {
-            _state->setMedia(doc["title"] | "", doc["artist"] | "", playing);
+            _state->setMedia(doc["title"] | "", doc["artist"] | "", playing, doc["art"] | 0);
         }
         return;
     }
 
     if (strcmp(type, "prof") == 0)
     {
+        // p - короткий токен (game/work/default), l - підпис для
+        // статусної строки. Стара прошивка отримувала лише p з повною
+        // назвою, тому підписом може бути і p.
+        const char* tag = doc["p"] | "default";
+        const char* label = doc["l"] | tag;
+        bool autoSwitch = (doc["auto"] | 1) != 0;
+
         if (_state != nullptr)
         {
-            _state->setProfile(doc["p"] | "");
+            _state->setProfile(label, tag, autoSwitch);
+        }
+        return;
+    }
+
+    if (strcmp(type, "art_begin") == 0)
+    {
+        int id = doc["id"] | 0;
+        int w = doc["w"] | 0;
+        int h = doc["h"] | 0;
+
+        // w = 0 або h = 0 - обкладинки немає: плата прибирає картинку.
+        if (id <= 0 || w <= 0 || h <= 0)
+        {
+            if (_state != nullptr)
+            {
+                _state->clearArt();
+            }
+            return;
+        }
+
+        if (_state != nullptr)
+        {
+            _state->beginArt(id, w, h);
+        }
+        return;
+    }
+
+    if (strcmp(type, "art") == 0)
+    {
+        int id = doc["id"] | 0;
+        int index = doc["i"] | -1;
+        int total = doc["n"] | 0;
+        const char* data = doc["d"] | "";
+
+        if (id <= 0 || index < 0 || total <= 0 || data[0] == '\0')
+        {
+            return;
+        }
+
+        // 512 сирих байт -> 684 символи base64 з запасом на вирівнювання.
+        uint8_t decoded[768];
+        size_t len = base64Decode(data, decoded, sizeof(decoded));
+        if (len == 0)
+        {
+            _dropCount++;
+            return;
+        }
+
+        if (_state != nullptr)
+        {
+            bool ok = _state->appendArt(id, index, total, decoded, len);
+            if ((index + 1) >= total)
+            {
+                if (ok)
+                {
+                    _state->commitArt(id, total);
+                }
+                else
+                {
+                    // Шматок не ліг (новий id або пропуск індексу):
+                    // обкладинка вважається зіпсованою і не показується.
+                    _state->abortArt(id);
+                    _dropCount++;
+                }
+            }
         }
         return;
     }

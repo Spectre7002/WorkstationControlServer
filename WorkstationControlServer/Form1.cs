@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using WorkstationControlServer.Audio;
 using WorkstationControlServer.Communication;
@@ -9,6 +11,7 @@ using WorkstationControlServer.Core;
 using WorkstationControlServer.Models;
 using WorkstationControlServer.ProcessManagement;
 using WorkstationControlServer.Sensors;
+using WorkstationControlServer.SystemActions;
 using System.IO;
 
 namespace WorkstationControlServer
@@ -44,9 +47,23 @@ namespace WorkstationControlServer
         private Button _btnLogPause = null!;
         private TextBox _txtManual = null!;
 
+        private NotifyIcon? _trayIcon;
+        private ContextMenuStrip? _trayMenu;
+        private ToolStripMenuItem? _trayPortMenu;
+        private ToolStripMenuItem? _trayAutostartItem;
+        private bool _reallyExit;
+        private bool _trayHintShown;
+
+        private Button _btnRefreshProcs = null!;
+
         private bool _isUpdatingFromSystem = false;
         private bool _isMonitoring = false;
         private bool _espLogPaused = false;
+
+        // Останні 200 рядків ESP Console. RichTextBox із 60000 символами
+        // тримає помітний обсяг керованої та нативної памʼяті, а в треї
+        // лог ніхто не читає.
+        private const int EspLogMaxLines = 200;
 
         private string _lastPingStr = "Очікування мережевої активності...";
         private double _downloadMBps;
@@ -76,8 +93,222 @@ namespace WorkstationControlServer
 
             _bridge = new DeviceBridge(_core, _serial);
 
+            SetupTray();
+
             this.Shown += new EventHandler(Form1_Shown);
+            this.Resize += new EventHandler(Form1_Resize);
         }
+
+        // Згортання вікна теж ховає його в трей: панель завдань не
+        // повинна тримати порожнє вікно, поки працює моніторинг.
+        private void Form1_Resize(object? sender, EventArgs e)
+        {
+            if (WindowState == FormWindowState.Minimized && _core.Config.CloseToTray)
+            {
+                HideToTray();
+            }
+        }
+
+        // Трей: показати вікно, вибрати порт, увімкнути автозапуск, вийти.
+        private void SetupTray()
+        {
+            _trayPortMenu = new ToolStripMenuItem("Порт");
+            _trayAutostartItem = new ToolStripMenuItem("Автозапуск із Windows");
+            _trayAutostartItem.CheckOnClick = false;
+            _trayAutostartItem.Click += new EventHandler(TrayAutostart_Click);
+
+            ToolStripMenuItem showItem = new ToolStripMenuItem("Показати");
+            showItem.Font = new Font(showItem.Font, FontStyle.Bold);
+            showItem.Click += new EventHandler(TrayShow_Click);
+
+            ToolStripMenuItem exitItem = new ToolStripMenuItem("Вихід");
+            exitItem.Click += new EventHandler(TrayExit_Click);
+
+            _trayMenu = new ContextMenuStrip();
+            _trayMenu.Items.Add(showItem);
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            _trayMenu.Items.Add(_trayPortMenu);
+            _trayMenu.Items.Add(_trayAutostartItem);
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            _trayMenu.Items.Add(exitItem);
+
+            _trayIcon = new NotifyIcon();
+            _trayIcon.Icon = SystemIcons.Application;
+            _trayIcon.Text = "Workstation Control Server";
+            _trayIcon.ContextMenuStrip = _trayMenu;
+            _trayIcon.Visible = true;
+            _trayIcon.DoubleClick += new EventHandler(TrayShow_Click);
+
+            RefreshTrayPortMenu();
+        }
+
+        private void RefreshTrayPortMenu()
+        {
+            if (_trayPortMenu == null)
+            {
+                return;
+            }
+
+            _trayPortMenu.DropDownItems.Clear();
+
+            ToolStripMenuItem autoItem = new ToolStripMenuItem("Авто (CH340)");
+            autoItem.Tag = string.Empty;
+            autoItem.Checked = (_cmbPort != null && _cmbPort.SelectedIndex <= 0);
+            autoItem.Click += new EventHandler(TrayPort_Click);
+            _trayPortMenu.DropDownItems.Add(autoItem);
+
+            string[] ports = SerialManager.GetPortNames();
+            for (int i = 0; i < ports.Length; i++)
+            {
+                ToolStripMenuItem item = new ToolStripMenuItem(ports[i]);
+                item.Tag = ports[i];
+                item.Checked = (_cmbPort != null && _cmbPort.SelectedIndex > 0 &&
+                    string.Equals(_cmbPort.SelectedItem as string, ports[i], StringComparison.OrdinalIgnoreCase));
+                item.Click += new EventHandler(TrayPort_Click);
+                _trayPortMenu.DropDownItems.Add(item);
+            }
+
+            _trayPortMenu.Enabled = _cmbPort != null;
+        }
+
+        private void TrayPort_Click(object? sender, EventArgs e)
+        {
+            ToolStripMenuItem? item = sender as ToolStripMenuItem;
+            if (item == null || _cmbPort == null)
+            {
+                return;
+            }
+
+            string port = (item.Tag as string) ?? string.Empty;
+
+            // Порт змінюється лише на зупиненому менеджері: SerialManager
+            // не вміє перемикати порт на льоту.
+            bool wasRunning = _serial.IsRunning;
+            if (wasRunning)
+            {
+                _serial.Stop();
+                _btnConnect.Text = "Підключити";
+            }
+
+            int index = port.Length == 0 ? 0 : _cmbPort.Items.IndexOf(port);
+            _cmbPort.SelectedIndex = index >= 0 ? index : 0;
+
+            if (wasRunning)
+            {
+                StartSerialFromSelection();
+            }
+
+            RefreshTrayPortMenu();
+        }
+
+        private void TrayAutostart_Click(object? sender, EventArgs e)
+        {
+            bool enabled = AutostartManager.IsEnabled();
+            string message;
+
+            bool ok = enabled
+                ? AutostartManager.Disable(out message)
+                : AutostartManager.Enable(out message);
+
+            if (!ok)
+            {
+                AppendEspLog("--- Автозапуск: " + message, Color.Firebrick);
+                Log.Info("автозапуск: " + message);
+                MessageBox.Show(message, "Автозапуск", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                AppendEspLog("--- Автозапуск: " + message, Color.Gray);
+                Log.Info("автозапуск: " + message);
+            }
+
+            RefreshTrayAutostartState();
+        }
+
+        private void RefreshTrayAutostartState()
+        {
+            if (_trayAutostartItem == null)
+            {
+                return;
+            }
+
+            bool enabled = AutostartManager.IsEnabled();
+            _trayAutostartItem.Checked = enabled;
+            _trayAutostartItem.Text = enabled
+                ? "Автозапуск із Windows (увімкнено)"
+                : "Автозапуск із Windows (вимкнено)";
+        }
+
+        private void TrayShow_Click(object? sender, EventArgs e)
+        {
+            RestoreWindow();
+        }
+
+        private void TrayExit_Click(object? sender, EventArgs e)
+        {
+            _reallyExit = true;
+            Close();
+        }
+
+        private void RestoreWindow()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized)
+            {
+                WindowState = FormWindowState.Normal;
+            }
+
+            Activate();
+            BringToFront();
+        }
+
+        private void HideToTray()
+        {
+            // Прихована форма звільняє обкладинку й текстові буфери:
+            // у треї вони не потрібні, а PictureBox тримає нативний GDI+.
+            _picAlbumArt.Image?.Dispose();
+            _picAlbumArt.Image = null;
+            _rtbEspLog.Clear();
+
+            Hide();
+
+            if (!_trayHintShown && _trayIcon != null)
+            {
+                _trayHintShown = true;
+                _trayIcon.ShowBalloonTip(
+                    3000,
+                    "Workstation Control Server",
+                    "Програма працює у треї. Вихід — через меню значка.",
+                    ToolTipIcon.Info);
+            }
+
+            ReleaseMemory();
+        }
+
+        // Вивантажує сторінки, які .NET уже не використовує. Виклик
+        // дешевий, тому його робимо лише на переході «у трей», а не
+        // в циклі опитування.
+        private static void ReleaseMemory()
+        {
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
+            GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
+
+            try
+            {
+                using (Process process = Process.GetCurrentProcess())
+                {
+                    SetProcessWorkingSetSize(process.Handle, -1, -1);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("зменшення робочого набору", ex);
+            }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr minimumWorkingSetSize, IntPtr maximumWorkingSetSize);
 
         private void SetupUI()
         {
@@ -131,10 +362,21 @@ namespace WorkstationControlServer
             _txtTasks.Top = 386;
             _txtTasks.Left = 20;
             _txtTasks.Width = 550;
-            _txtTasks.Height = 180;
+            _txtTasks.Height = 150;
             _txtTasks.ReadOnly = true;
-            _txtTasks.Text = "Очікування даних диспетчера задач...";
+            _txtTasks.Text = "Натисніть «Оновити процеси» для списку.";
             this.Controls.Add(_txtTasks);
+
+            // Список процесів більше не опитується у фоні (це перебір усіх
+            // процесів системи щосекунди), тому оновлення — вручну.
+            _btnRefreshProcs = new Button();
+            _btnRefreshProcs.Text = "Оновити процеси";
+            _btnRefreshProcs.Top = 540;
+            _btnRefreshProcs.Left = 20;
+            _btnRefreshProcs.Width = 200;
+            _btnRefreshProcs.Height = 32;
+            _btnRefreshProcs.Click += new EventHandler(BtnRefreshProcs_Click);
+            this.Controls.Add(_btnRefreshProcs);
 
             Button btnLock = new Button() { Text = "Блокувати", Top = 574, Left = 20, Width = 130, Height = 42 };
             btnLock.Click += new EventHandler(BtnLock_Click);
@@ -378,6 +620,10 @@ namespace WorkstationControlServer
             RefreshPorts();
             _core.Start();
 
+            // Стан автозапуску читаємо після показу вікна: schtasks
+            // запускається окремим процесом і не має затримувати старт.
+            RefreshTrayAutostartState();
+
             int currentBrightness = _core.GetBrightness();
             if (currentBrightness >= 0 && currentBrightness <= 100)
             {
@@ -419,6 +665,11 @@ namespace WorkstationControlServer
                 return;
             }
 
+            StartSerialFromSelection();
+        }
+
+        private void StartSerialFromSelection()
+        {
             string port = _cmbPort.SelectedIndex <= 0
                 ? string.Empty
                 : (_cmbPort.SelectedItem as string ?? string.Empty);
@@ -491,17 +742,41 @@ namespace WorkstationControlServer
                 return;
             }
 
-            if (_rtbEspLog.TextLength > 60000)
+            // У треї лог ніхто не бачить: не тримаємо ні рядків, ні
+            // нативних буферів RichTextBox заради невидимого вікна.
+            if (!this.Visible || this.WindowState == FormWindowState.Minimized)
             {
-                _rtbEspLog.Clear();
+                return;
             }
 
             _rtbEspLog.SelectionStart = _rtbEspLog.TextLength;
             _rtbEspLog.SelectionLength = 0;
             _rtbEspLog.SelectionColor = color;
             _rtbEspLog.AppendText(DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture) + "  " + text + Environment.NewLine);
+
+            TrimEspLog();
+
             _rtbEspLog.SelectionStart = _rtbEspLog.TextLength;
             _rtbEspLog.ScrollToCaret();
+        }
+
+        // Буфер обмежений останніми 200 рядками: RichTextBox тримає
+        // окремий нативний буфер на весь текст.
+        private void TrimEspLog()
+        {
+            if (_rtbEspLog.Lines.Length <= EspLogMaxLines)
+            {
+                return;
+            }
+
+            string[] lines = _rtbEspLog.Lines;
+            int keep = EspLogMaxLines;
+            string[] tail = new string[keep];
+            Array.Copy(lines, lines.Length - keep, tail, 0, keep);
+
+            _rtbEspLog.Lines = tail;
+            _rtbEspLog.SelectionStart = _rtbEspLog.TextLength;
+            _rtbEspLog.SelectionLength = 0;
         }
 
         private void BtnStart_Click(object sender, EventArgs e)
@@ -687,20 +962,41 @@ namespace WorkstationControlServer
             PostToUi(() => RenderProcesses(processes));
         }
 
+        // У треї вікно приховане: будувати рядки для невидимих TextBox
+        // означає щосекунди створювати смiття, яке потім збирає GC.
+        private bool UiHidden
+        {
+            get { return !this.Visible || this.WindowState == FormWindowState.Minimized; }
+        }
+
         private void RenderTelemetry(TelemetryData data)
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             string gpuTemp = data.GpuTemperature > 0
                 ? data.GpuTemperature + " °C" + (data.GpuTempIsEstimated ? " (iGPU)" : "")
                 : "N/A";
 
+            string cpuPower = data.CpuPowerWatts >= 0
+                ? data.CpuPowerWatts.ToString(CultureInfo.InvariantCulture) + " W"
+                : "н/д";
+            string gpuPower = data.GpuPowerWatts >= 0
+                ? data.GpuPowerWatts.ToString(CultureInfo.InvariantCulture) + " W"
+                : "н/д";
+
             string log = "=== Показники заліза ===\r\n\r\n";
             log += string.Format("CPU Температура:\t{0} °C\r\n", data.CpuTemperature);
             log += string.Format("CPU Навантаження:\t{0} %\r\n", data.CpuLoad);
-            log += string.Format("CPU Частота:\t\t{0} MHz\r\n\r\n", data.CpuClock);
+            log += string.Format("CPU Частота:\t\t{0} MHz\r\n", data.CpuClock);
+            log += string.Format("CPU Потужність:\t{0}\r\n\r\n", cpuPower);
 
             log += string.Format("GPU Температура:\t{0}\r\n", gpuTemp);
             log += string.Format("GPU Навантаження:\t{0} %\r\n", data.GpuLoad);
-            log += string.Format("GPU Частота:\t\t{0} MHz\r\n\r\n", data.GpuClock);
+            log += string.Format("GPU Частота:\t\t{0} MHz\r\n", data.GpuClock);
+            log += string.Format("GPU Потужність:\t{0}\r\n\r\n", gpuPower);
 
             log += string.Format("ОЗП Використання:\t{0} %  ({1:0.0} / {2:0.0} GB)\r\n", data.RamUsagePercent, data.RamUsedGB, data.RamTotalGB);
             log += string.Format("ОЗП Частота:\t\t{0} MT/s\r\n", data.RamSpeedMts);
@@ -720,16 +1016,32 @@ namespace WorkstationControlServer
 
         private void RenderNetwork()
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             _txtNetwork.Text = _lastPingStr + string.Format("\r\n\r\nЗавантаження: {0:0.0} MB/s | Віддача: {1:0.0} MB/s", _downloadMBps, _uploadMBps);
         }
 
         private void RenderProfile(string windowTitle, string processName, string profile)
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             _txtProfile.Text = string.Format("Вікно: {0}  |  Процес: {1}  |  Профіль ESP32: {2}", windowTitle, processName, profile);
         }
 
+
         private void RenderMasterAudio(float volume, bool isMuted)
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             _isUpdatingFromSystem = true;
             _tbVolume.Value = Math.Clamp((int)Math.Round(volume), 0, 100);
             _chkMute.Checked = isMuted;
@@ -795,6 +1107,12 @@ namespace WorkstationControlServer
             }
         }
 
+        private void BtnRefreshProcs_Click(object? sender, EventArgs e)
+        {
+            _txtTasks.Text = "Оновлення...";
+            _core.RefreshProcesses();
+        }
+
         private Panel CreateAppControlPanel(AudioSessionInfo info)
         {
             Panel p = new Panel();
@@ -836,8 +1154,15 @@ namespace WorkstationControlServer
             return p;
         }
 
+        // Приховане вікно не має тримати важку обкладинку в памʼяті:
+        // при показі вона прийде з наступною подією треку.
         private void RenderTrack(TrackState track)
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             _lblTrackTitle.Text = string.IsNullOrWhiteSpace(track.Title)
                 ? "Трек не відтворюється"
                 : track.Title;
@@ -869,10 +1194,30 @@ namespace WorkstationControlServer
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // Закриття хрестиком — це згортання в трей, а не вихід:
+            // моніторинг заліза і зв'язок з ESP мають лишатися живими.
+            if (!_reallyExit && e.CloseReason == CloseReason.UserClosing)
+            {
+                Settings settings = _core.Config;
+                if (settings.CloseToTray)
+                {
+                    e.Cancel = true;
+                    HideToTray();
+                    return;
+                }
+            }
+
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+            }
+
             _bridge?.Dispose();
             _serial?.Dispose();
             _core?.Dispose();
             _picAlbumArt?.Image?.Dispose();
+            _trayIcon?.Dispose();
+            _trayMenu?.Dispose();
             base.OnFormClosing(e);
         }
     }

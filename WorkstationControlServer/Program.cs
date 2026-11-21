@@ -2,24 +2,59 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Windows.Forms;
+using WorkstationControlServer.Core;
 
 namespace WorkstationControlServer
 {
     internal static class Program
     {
+        // Один екземпляр на сесію. Іменований м'ютекс живе в межах сеансу
+        // користувача, тому другий запуск не створює друге вікно і другий
+        // COM-обробник, а просто активує вже запущене.
+        private const string SingleInstanceMutexName = @"Local\WorkstationControlServer.SingleInstance";
+
         /// <summary>
-        ///  The main entry point for the application.
+        ///  Головна точка входу в застосунок.
         /// </summary>
         [STAThread]
         static void Main()
         {
-            ApplicationConfiguration.Initialize();
+            using (Mutex mutex = new Mutex(true, SingleInstanceMutexName, out bool isFirstInstance))
+            {
+                if (!isFirstInstance)
+                {
+                    // Другий екземпляр не потрібен: повідомляємо користувача
+                    // і виходимо, не чіпаючи порт і драйвери.
+                    MessageBox.Show(
+                        "Workstation Control Server вже запущено. Вікно програми — у треї.",
+                        "Workstation Control Server",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
 
-            // ����������� �������� �� ������������ �������� PawnIO
-            EnsurePawnIOInstalled();
+                ApplicationConfiguration.Initialize();
 
-            Application.Run(new Form1());
+                // У WinExe немає консолі: без цього всі повідомлення про
+                // помилки (Console.WriteLine) зникають безслідно.
+                Log.EnsureInitialized();
+                Console.SetOut(new LogTextWriter());
+                Log.Info("старт застосунку, лог: " + Log.CurrentFilePath);
+
+                Application.ThreadException += (sender, args) => Log.Error("UI-потік", args.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (sender, args) =>
+                    Log.WriteLine("[ERR] критична помилка: " + args.ExceptionObject);
+
+                // Драйвер потрібен для доступу до датчиків через PawnIO
+                EnsurePawnIOInstalled();
+
+                Application.Run(new Form1());
+
+                Log.Info("вихід застосунку");
+                GC.KeepAlive(mutex);
+            }
         }
 
         private static void EnsurePawnIOInstalled()
@@ -27,7 +62,7 @@ namespace WorkstationControlServer
             string pawnIoPath = @"C:\Program Files\PawnIO\PawnIO.sys";
             string altPawnIoPath = @"C:\Windows\System32\drivers\pawnio.sys";
 
-            // ���� ������� ��� ����������� � ������� � ����������
+            // Якщо драйвер уже встановлено — нічого не робимо
             if (File.Exists(pawnIoPath) || File.Exists(altPawnIoPath))
             {
                 return;
@@ -42,7 +77,7 @@ namespace WorkstationControlServer
                 string resourceName = null;
                 string[] resourceNames = assembly.GetManifestResourceNames();
 
-                // 1. ������ ������ ���������� ������ ��������� .exe
+                // 1. Шукаємо вбудований у збірку інсталятор драйвера
                 for (int i = 0; i < resourceNames.Length; i++)
                 {
                     if (resourceNames[i].EndsWith("PawnIO_Setup.exe", StringComparison.OrdinalIgnoreCase) ||
@@ -70,7 +105,7 @@ namespace WorkstationControlServer
                     }
                 }
 
-                // 2. ���� ������� ������� ���� � ������ ���� � ����� �������� �� �����
+                // 2. Інакше шукаємо інсталятор поруч із програмою
                 if (string.IsNullOrEmpty(targetInstallerPath))
                 {
                     string baseDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -92,7 +127,7 @@ namespace WorkstationControlServer
                     }
                 }
 
-                // 3. ������ ����������� � ����
+                // 3. Запускаємо інсталятор і чекаємо завершення
                 if (!string.IsNullOrEmpty(targetInstallerPath) && File.Exists(targetInstallerPath))
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
@@ -100,10 +135,9 @@ namespace WorkstationControlServer
                     psi.Arguments = "-install -silent";
                     psi.UseShellExecute = true;
 
-                    Process proc = Process.Start(psi);
-                    if (proc != null)
+                    using (Process proc = Process.Start(psi))
                     {
-                        proc.WaitForExit();
+                        proc?.WaitForExit();
                     }
 
                     if (isTempFile && File.Exists(targetInstallerPath))
@@ -114,7 +148,7 @@ namespace WorkstationControlServer
             }
             catch (Exception ex)
             {
-                Console.WriteLine("������� ������������� ������������ �������� PawnIO: " + ex.Message);
+                Log.Error("встановлення драйвера PawnIO", ex);
             }
         }
     }

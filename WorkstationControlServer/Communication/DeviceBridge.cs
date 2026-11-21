@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using WorkstationControlServer.Audio;
@@ -16,6 +17,11 @@ namespace WorkstationControlServer.Communication
         private static readonly TimeSpan VolumeInterval = TimeSpan.FromMilliseconds(50);
         private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan ProcsInterval = TimeSpan.FromSeconds(2);
+
+        // Обкладинка: один шматок за раз, не частіше ніж раз на 40 мс.
+        // Рядок з 512 байт даних - це ~730 байт JSON, тобто ~65 мс на
+        // 921600 бод; частіше слати сенсу немає, порт і так зайнятий.
+        private static readonly TimeSpan ArtInterval = TimeSpan.FromMilliseconds(40);
 
         private readonly ServerCore _core;
         private readonly SerialManager _serial;
@@ -53,6 +59,16 @@ namespace WorkstationControlServer.Communication
         private bool _volumePending;
         private bool _connected;
         private bool _disposed;
+
+        // Стан передачі обкладинки.
+        private int _artId;
+        private int _artShownId;
+        private byte[]? _artPending;
+        private int _artOffset;
+        private int _artTotal;
+        private bool _artBeginSent;
+        private DateTime _lastArtSent = DateTime.MinValue;
+        private int _artGeneration;
 
         private Task? _timerTask;
 
@@ -110,11 +126,25 @@ namespace WorkstationControlServer.Communication
         {
             lock (_sync)
             {
+                // ESP перезапустилась і нічого не памʼятає про обкладинку:
+                // передачу починаємо заново з новим id.
+                _artOffset = 0;
+                _artTotal = 0;
+                _artBeginSent = false;
+                _artShownId = 0;
+
                 Send(Protocol.Hello(), SendPriority.High);
                 SendVolume(true);
                 SendApps(true);
                 SendMedia(true);
                 SendProfile(true);
+            }
+
+            // Обкладинку після перепідключення надсилаємо знову.
+            byte[]? art = _track?.AlbumArt;
+            if (art != null && art.Length > 0)
+            {
+                StartArtDecode(art);
             }
         }
 
@@ -271,7 +301,10 @@ namespace WorkstationControlServer.Communication
             {
                 if (IsTelemetryPage(_core.ActivePage))
                 {
-                    Send(Protocol.Telemetry(data), SendPriority.Normal);
+                    // Годинник на платі бере час із ПК: у ESP немає RTC,
+                    // а NTP піднімати заради HH:mm недоцільно.
+                    string time = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
+                    Send(Protocol.Telemetry(data, time), SendPriority.Normal);
                 }
             }
         }
@@ -358,8 +391,13 @@ namespace WorkstationControlServer.Communication
             lock (_sync)
             {
                 _track = track;
+
+                // Назву й виконавця показуємо одразу, з попередньою
+                // обкладинкою: новий art id прийде після передачі.
                 SendMedia(false);
             }
+
+            StartArtDecode(track.AlbumArt);
         }
 
         private void Core_ProfileChanged(string windowTitle, string processName, string profile)
@@ -369,6 +407,71 @@ namespace WorkstationControlServer.Communication
                 _profile = profile;
                 SendProfile(false);
             }
+        }
+
+        // Декодування JPEG/PNG і масштабування - не для UI-потоку,
+        // тому обкладинка готується у фоновій задачі.
+        private void StartArtDecode(byte[]? source)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (source == null || source.Length == 0)
+            {
+                lock (_sync)
+                {
+                    _artPending = null;
+                    _artOffset = 0;
+                    _artTotal = 0;
+                    _artBeginSent = false;
+                    _artShownId = 0;
+                    SendMedia(false);
+                }
+
+                return;
+            }
+
+            // Покоління захищає від гонки: якщо трек змінився, поки
+            // декодувалась попередня обкладинка, результат застаріє
+            // і не перезапише нове зображення.
+            int generation;
+            lock (_sync)
+            {
+                _artGeneration++;
+                generation = _artGeneration;
+            }
+
+            _ = Task.Run(() =>
+            {
+                byte[]? encoded = AlbumArtEncoder.Encode(source);
+
+                lock (_sync)
+                {
+                    if (_disposed || generation != _artGeneration)
+                    {
+                        return;
+                    }
+
+                    if (encoded == null || encoded.Length == 0)
+                    {
+                        _artPending = null;
+                        _artTotal = 0;
+                        _artOffset = 0;
+                        _artBeginSent = false;
+                        _artShownId = 0;
+                        SendMedia(false);
+                        return;
+                    }
+
+                    _artPending = encoded;
+                    _artOffset = 0;
+                    _artBeginSent = false;
+                    _artTotal = (encoded.Length + Protocol.ArtChunkBytes - 1) / Protocol.ArtChunkBytes;
+                    _artId++;
+                }
+            });
         }
 
         private void Core_ProcessesUpdated(List<ProcessInfo> processes)
@@ -431,14 +534,20 @@ namespace WorkstationControlServer.Communication
 
         private void SendMedia(bool force)
         {
-            string json = Protocol.Media(_track ?? new TrackState(string.Empty, string.Empty, null, false));
+            SendMedia(force, SendPriority.Normal);
+        }
+
+        private void SendMedia(bool force, SendPriority priority)
+        {
+            TrackState track = _track ?? new TrackState(string.Empty, string.Empty, null, false);
+            string json = Protocol.Media(track, _artShownId);
             if (!force && json == _lastMediaJson)
             {
                 return;
             }
 
             _lastMediaJson = json;
-            Send(json, SendPriority.Normal);
+            Send(json, priority);
         }
 
         private void SendProfile(bool force)
@@ -448,26 +557,99 @@ namespace WorkstationControlServer.Communication
                 return;
             }
 
-            if (!force && _profile == _lastProfile)
+            string token = Protocol.ProfileToken(_profile);
+            if (!force && token == _lastProfile)
             {
                 return;
             }
 
-            _lastProfile = _profile;
-            Send(Protocol.Profile(_profile), SendPriority.Normal);
+            _lastProfile = token;
+            Send(Protocol.Profile(_profile, _core.Config.AutoSwitchGameProfile), SendPriority.Normal);
         }
 
-        private void Send(string json, SendPriority priority)
+        // Обкладинка має найнижчий пріоритет, тому повний цикл передачі
+        // віддаємо невеликими порціями за такт: телеметрія й команди не
+        // чекають у черзі за 25 шматками.
+        private const int ArtChunksPerTick = 8;
+
+        private void PumpArt(DateTime now)
+        {
+            if (_artPending == null || _artTotal <= 0)
+            {
+                return;
+            }
+
+            if (now - _lastArtSent < ArtInterval)
+            {
+                return;
+            }
+
+            _lastArtSent = now;
+
+            if (!_artBeginSent)
+            {
+                if (Send(Protocol.ArtBegin(_artId, AlbumArtEncoder.Size, AlbumArtEncoder.Size), SendPriority.Low))
+                {
+                    _artBeginSent = true;
+                }
+
+                return;
+            }
+
+            for (int sent = 0; sent < ArtChunksPerTick; sent++)
+            {
+                if (_artOffset >= _artPending.Length)
+                {
+                    break;
+                }
+
+                int count = Math.Min(Protocol.ArtChunkBytes, _artPending.Length - _artOffset);
+                int index = _artOffset / Protocol.ArtChunkBytes;
+
+                string json = Protocol.ArtChunk(_artId, index, _artTotal, _artPending, _artOffset, count);
+                if (!Send(json, SendPriority.Low))
+                {
+                    // Черга заповнена: решту відправимо наступного такту.
+                    return;
+                }
+
+                _artOffset += count;
+                _lastSend = now;
+            }
+
+            if (_artOffset >= _artPending.Length)
+            {
+                // Усі шматки пішли: тепер media з новим art id покаже
+                // обкладинку на платі. Буфер звільняємо, щоб PumpArt
+                // не повторював цю гілку на кожному такті.
+                _artShownId = _artId;
+                _artPending = null;
+                _artOffset = 0;
+                _artTotal = 0;
+                _artBeginSent = false;
+
+                // Повідомлення про нову обкладинку важливіше за
+                // телеметрію: у черзі Low уже стоять шматки, тому
+                // штовхаємо media вперед, інакше плата покаже
+                // обкладинку із запізненням на кілька секунд.
+                SendMedia(false, SendPriority.High);
+            }
+        }
+
+        private bool Send(string json, SendPriority priority)
         {
             if (_disposed || !_connected)
             {
-                return;
+                return false;
             }
 
             if (_serial.SendLine(json, priority))
             {
                 _lastSend = DateTime.UtcNow;
+                return true;
             }
+
+            return false;
         }
 
         private async Task TimerLoopAsync(CancellationToken token)
@@ -510,6 +692,8 @@ namespace WorkstationControlServer.Communication
                     _volumePending = false;
                     SendVolume(false);
                 }
+
+                PumpArt(now);
 
                 if (now - _lastSend >= PingInterval)
                 {

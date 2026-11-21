@@ -1,6 +1,7 @@
 #include "Ui.hpp"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #include <lvgl.h>
 #include <stdio.h>
@@ -42,6 +43,36 @@ static constexpr uint32_t COL_OK = 0x37B24D;
 static constexpr uint32_t COL_WARN = 0xF08C00;
 static constexpr uint32_t COL_DANGER = 0xD6336C;
 
+// Кольори температури за нагрівом (вимога етапу 6.1).
+static constexpr uint32_t COL_TEMP_OK = 0x4ADE80;    // < 65 °C
+static constexpr uint32_t COL_TEMP_WARN = 0xFACC15;  // 65..82 °C
+static constexpr uint32_t COL_TEMP_CRIT = 0xF87171;  // >= порога компонента
+
+static constexpr int CPU_TEMP_CRIT = 83;
+static constexpr int GPU_TEMP_CRIT = 80;
+
+// Температура здорового стану залежить від компонента: у GPU поріг
+// критичної нижчий, ніж у CPU.
+static uint32_t tempColor(int tempCelsius, int critThreshold)
+{
+    if (tempCelsius <= 0)
+    {
+        return COL_TEXT_DIM;
+    }
+
+    if (tempCelsius >= critThreshold)
+    {
+        return COL_TEMP_CRIT;
+    }
+
+    if (tempCelsius >= 65)
+    {
+        return COL_TEMP_WARN;
+    }
+
+    return COL_TEMP_OK;
+}
+
 enum Screen : uint8_t
 {
     SCR_DASHBOARD = 0,
@@ -80,6 +111,9 @@ static lv_obj_t* s_ramLabel = nullptr;
 static lv_obj_t* s_netLabel = nullptr;
 static lv_obj_t* s_netSpeed = nullptr;
 
+// System: лічильники TX/RX переїхали сюди (у статус-барі тепер годинник).
+static lv_obj_t* s_systemCounters = nullptr;
+
 // Audio
 static lv_obj_t* s_masterSlider = nullptr;
 static lv_obj_t* s_masterLabel = nullptr;
@@ -97,6 +131,25 @@ static lv_obj_t* s_mediaTitle = nullptr;
 static lv_obj_t* s_mediaArtist = nullptr;
 static lv_obj_t* s_mediaState = nullptr;
 static lv_obj_t* s_mediaToggleLabel = nullptr;
+
+// Обкладинка: пікселі живуть у PSRAM, дескриптор LVGL лише посилається
+// на них. Буфер не перевиділяється на кожен трек.
+static lv_obj_t*      s_mediaArt = nullptr;
+static uint8_t*       s_artPixels = nullptr;
+static lv_img_dsc_t   s_artDsc;
+static int            s_artShown = 0;
+
+// Dashboard: ігровий вигляд поверх звичайних показників.
+static lv_obj_t* s_dashGame = nullptr;
+static lv_obj_t* s_gameGpuValue = nullptr;
+static lv_obj_t* s_gameGpuBar = nullptr;
+static lv_obj_t* s_gamePingValue = nullptr;
+static lv_obj_t* s_gameServerValue = nullptr;
+static lv_obj_t* s_gameInfoValue = nullptr;
+static bool      s_gameViewActive = false;
+static bool      s_autoSwitched = false;
+static Screen    s_tabBeforeGame = SCR_DASHBOARD;
+static char      s_lastProfileTag[PROFILE_TAG_LEN + 1] = { 0 };
 
 // System
 static lv_obj_t* s_brightSlider = nullptr;
@@ -204,9 +257,8 @@ static void refreshDashboard();
 static void refreshAudio();
 static void refreshMedia();
 
-static void onTabClicked(lv_event_t* e)
+static void activateTab(Screen target, bool sendPage)
 {
-    Screen target = (Screen)(lv_uintptr_t)lv_event_get_user_data(e);
     if (target >= SCR_COUNT)
     {
         return;
@@ -254,8 +306,30 @@ static void onTabClicked(lv_event_t* e)
         break;
     }
 
-    g_link.sendPage(PAGE_NAMES[target]);
-    logf("[UI] вкладка=%s", PAGE_NAMES[target]);
+    if (sendPage)
+    {
+        g_link.sendPage(PAGE_NAMES[target]);
+        logf("[UI] вкладка=%s", PAGE_NAMES[target]);
+    }
+}
+
+static void onTabClicked(lv_event_t* e)
+{
+    Screen target = (Screen)(lv_uintptr_t)lv_event_get_user_data(e);
+    if (target >= SCR_COUNT)
+    {
+        return;
+    }
+
+    // Ручний вибір вкладки скасовує автоперемикання до кінця гри,
+    // інакше користувача викидало б назад на Dashboard.
+    if (s_autoSwitched)
+    {
+        s_autoSwitched = false;
+        s_tabBeforeGame = target;
+    }
+
+    activateTab(target, true);
 }
 
 static void onMasterSlider(lv_event_t* e)
@@ -450,12 +524,18 @@ static void buildStatusBar()
     lv_label_set_text(s_statusPc, "PC OFFLINE");
     lv_obj_align(s_statusPc, LV_ALIGN_LEFT_MID, 2, 0);
 
-    s_statusProfile = makeLabel(bar, &lv_font_ui_20, COL_TEXT);
+    // Профіль стоїть одразу за "PC ONLINE"/"PC OFFLINE" (обидва ~110 px
+    // шрифтом 20) і не наїжджає на нього.
+    s_statusProfile = makeLabel(bar, &lv_font_ui_14, COL_TEXT);
     lv_label_set_text(s_statusProfile, "");
-    lv_obj_align(s_statusProfile, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_align(s_statusProfile, LV_ALIGN_LEFT_MID, 118, 0);
+    // Довга назва профілю не має залазити під годинник.
+    lv_obj_set_width(s_statusProfile, 300);
+    lv_label_set_long_mode(s_statusProfile, LV_LABEL_LONG_DOT);
 
-    s_statusLink = makeLabel(bar, &lv_font_ui_14, COL_TEXT_DIM);
-    lv_label_set_text(s_statusLink, "tx 0 / rx 0");
+    // Годинник замість лічильників TX/RX: у правому куті.
+    s_statusLink = makeLabel(bar, &lv_font_ui_20, COL_TEXT);
+    lv_label_set_text(s_statusLink, "--:--");
     lv_obj_align(s_statusLink, LV_ALIGN_RIGHT_MID, -2, 0);
 }
 
@@ -504,6 +584,56 @@ static void buildDashboard()
     s_netSpeed = makeLabel(netPanel, &lv_font_ui_14, COL_TEXT_DIM);
     lv_label_set_text(s_netSpeed, "");
     lv_obj_set_pos(s_netSpeed, 0, 20);
+
+    // Ігровий вигляд: той самий екран Dashboard, але замість RAM і
+    // звичайної панелі мережі - великий GPU, ping і сервер. Показується
+    // лише при prof = game (див. applyProfileSwitch), тому елементи
+    // лежать окремим контейнером поверх стандартних рядків.
+    s_dashGame = lv_obj_create(scr);
+    lv_obj_set_size(s_dashGame, SCREEN_W - 16, CONTENT_H - 16);
+    lv_obj_set_pos(s_dashGame, 0, 0);
+    lv_obj_set_style_bg_color(s_dashGame, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_dashGame, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_dashGame, 0, 0);
+    lv_obj_set_style_radius(s_dashGame, 0, 0);
+    lv_obj_set_style_pad_all(s_dashGame, 0, 0);
+    lv_obj_clear_flag(s_dashGame, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_dashGame, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t* gpuPanel = lv_obj_create(s_dashGame);
+    lv_obj_set_size(gpuPanel, SCREEN_W - 16, 118);
+    lv_obj_set_pos(gpuPanel, 0, 0);
+    stylePanel(gpuPanel);
+
+    lv_obj_t* gpuCaption = makeLabel(gpuPanel, &lv_font_ui_20, COL_TEXT_DIM);
+    lv_label_set_text(gpuCaption, "GPU");
+    lv_obj_set_pos(gpuCaption, 0, 0);
+
+    s_gameGpuValue = makeLabel(gpuPanel, &lv_font_ui_28, COL_TEXT);
+    lv_label_set_text(s_gameGpuValue, "--");
+    lv_obj_set_pos(s_gameGpuValue, 0, 26);
+
+    s_gameGpuBar = lv_bar_create(gpuPanel);
+    lv_obj_set_width(s_gameGpuBar, SCREEN_W - 16 - 16);
+    lv_obj_set_pos(s_gameGpuBar, 0, 70);
+    styleBar(s_gameGpuBar, COL_WARN);
+
+    lv_obj_t* netPanelGame = lv_obj_create(s_dashGame);
+    lv_obj_set_size(netPanelGame, SCREEN_W - 16, 96);
+    lv_obj_set_pos(netPanelGame, 0, 122);
+    stylePanel(netPanelGame);
+
+    s_gamePingValue = makeLabel(netPanelGame, &lv_font_ui_28, COL_OK);
+    lv_label_set_text(s_gamePingValue, "ping --");
+    lv_obj_set_pos(s_gamePingValue, 0, 0);
+
+    s_gameServerValue = makeLabel(netPanelGame, &lv_font_ui_14, COL_TEXT);
+    lv_label_set_text(s_gameServerValue, "");
+    lv_obj_set_pos(s_gameServerValue, 0, 40);
+
+    s_gameInfoValue = makeLabel(netPanelGame, &lv_font_ui_14, COL_TEXT_DIM);
+    lv_label_set_text(s_gameInfoValue, "");
+    lv_obj_set_pos(s_gameInfoValue, 0, 62);
 
     s_screen[SCR_DASHBOARD] = scr;
 }
@@ -617,19 +747,34 @@ static void buildMedia()
 {
     lv_obj_t* scr = makeScreen(s_root);
 
+    // Обкладинка 80x80 зліва, текст праворуч: так само, як у формі ПК.
+    lv_obj_t* artPanel = lv_obj_create(scr);
+    lv_obj_set_size(artPanel, 96, 96);
+    lv_obj_set_pos(artPanel, 0, 0);
+    stylePanel(artPanel);
+    lv_obj_set_style_bg_color(artPanel, lv_color_hex(COL_PANEL_HI), 0);
+    lv_obj_set_style_pad_all(artPanel, 8, 0);
+
+    // Заглушка — світліша панель під картинкою: коли обкладинки немає,
+    // саме зображення приховане і видно цей фон.
+    s_mediaArt = lv_img_create(artPanel);
+    lv_obj_set_size(s_mediaArt, ART_SIZE, ART_SIZE);
+    lv_obj_center(s_mediaArt);
+    lv_obj_add_flag(s_mediaArt, LV_OBJ_FLAG_HIDDEN);
+
     lv_obj_t* panel = lv_obj_create(scr);
-    lv_obj_set_size(panel, SCREEN_W - 16, 96);
-    lv_obj_set_pos(panel, 0, 0);
+    lv_obj_set_size(panel, SCREEN_W - 16 - 104, 96);
+    lv_obj_set_pos(panel, 104, 0);
     stylePanel(panel);
 
     s_mediaTitle = makeLabel(panel, &lv_font_ui_20, COL_TEXT);
-    lv_obj_set_width(s_mediaTitle, SCREEN_W - 32);
+    lv_obj_set_width(s_mediaTitle, SCREEN_W - 16 - 104 - 16);
     lv_label_set_long_mode(s_mediaTitle, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_label_set_text(s_mediaTitle, "Немає треку");
     lv_obj_set_pos(s_mediaTitle, 0, 4);
 
     s_mediaArtist = makeLabel(panel, &lv_font_ui_14, COL_TEXT_DIM);
-    lv_obj_set_width(s_mediaArtist, SCREEN_W - 32);
+    lv_obj_set_width(s_mediaArtist, SCREEN_W - 16 - 104 - 16);
     lv_label_set_long_mode(s_mediaArtist, LV_LABEL_LONG_DOT);
     lv_label_set_text(s_mediaArtist, "");
     lv_obj_set_pos(s_mediaArtist, 0, 34);
@@ -775,6 +920,11 @@ static void buildSystem()
     lv_obj_add_event_cb(s_brightSlider, onBrightness, LV_EVENT_VALUE_CHANGED, nullptr);
     lv_obj_add_event_cb(s_brightSlider, onBrightness, LV_EVENT_RELEASED, nullptr);
 
+    // Лічильники обміну: раніше жили у статус-барі, тепер тут.
+    s_systemCounters = makeLabel(scr, &lv_font_ui_14, COL_TEXT_DIM);
+    lv_label_set_text(s_systemCounters, "tx 0 / rx 0");
+    lv_obj_set_pos(s_systemCounters, 0, (btnH + 8) * 2 + 66);
+
     s_screen[SCR_SYSTEM] = scr;
 }
 
@@ -800,6 +950,72 @@ static void buildOfflineOverlay()
 }
 
 // ---------- оновлення зі стану ----------
+// Годинник у статус-барі. Час приходить у tele раз на секунду, але
+// між пакетами хвилину рахуємо самі: інакше при рідкісному tele
+// (сторінка без телеметрії) годинник застигав би.
+static void refreshClock()
+{
+    if (s_statusLink == nullptr)
+    {
+        return;
+    }
+
+    static char lastShown[8] = { 0 };
+    static uint32_t lastBaseMs = 0;
+    static int baseHour = -1;
+    static int baseMinute = -1;
+
+    char text[8];
+
+    bool havePcTime = (strlen(s_snap.tele.time) >= 4) &&
+                      (s_snap.tele.time[2] == ':');
+
+    if (havePcTime)
+    {
+        // Час із ПК: базою стає останнє отримане значення.
+        int hour = (s_snap.tele.time[0] - '0') * 10 + (s_snap.tele.time[1] - '0');
+        int minute = (s_snap.tele.time[3] - '0') * 10 + (s_snap.tele.time[4] - '0');
+
+        if (hour >= 0 && hour < 24 && minute >= 0 && minute < 60)
+        {
+            baseHour = hour;
+            baseMinute = minute;
+            lastBaseMs = millis();
+        }
+    }
+
+    if (baseHour < 0)
+    {
+        // ПК ще не надіслав час: показуємо прочерки, без вигаданого часу.
+        text[0] = '-';
+        text[1] = '-';
+        text[2] = ':';
+        text[3] = '-';
+        text[4] = '-';
+        text[5] = '\0';
+    }
+    else
+    {
+        // Локальний тік: одна хвилина після останнього пакета.
+        uint32_t elapsedMin = (millis() - lastBaseMs) / 60000UL;
+        int total = baseHour * 60 + baseMinute + (int)elapsedMin;
+        total %= 24 * 60;
+
+        int hour = total / 60;
+        int minute = total % 60;
+
+        snprintf(text, sizeof(text), "%02d:%02d", hour, minute);
+    }
+
+    if (strcmp(lastShown, text) == 0)
+    {
+        return;
+    }
+
+    copyUtf8(lastShown, sizeof(lastShown), text);
+    setLabelIfChanged(s_statusLink, text);
+}
+
 static void refreshStatus()
 {
     static bool lastOnline = false;
@@ -823,10 +1039,17 @@ static void refreshStatus()
         }
     }
 
+    // «PC ONLINE» і профіль раніше злипалися в одне слово: додаємо
+    // явний роздільник. Шрифт 14 для профілю, бо назва довга.
     if (s_snap.profile[0] != '\0')
     {
-        char text[40];
-        snprintf(text, sizeof(text), "профіль: %s", s_snap.profile);
+        // Буфер із запасом: профіль до 64 байт UTF-8 плюс 13 байт префікса.
+        // snprintf може обрізати посеред символу, тому копіюємо через
+        // copyUtf8, яка відступає на межу кодування.
+        char text[PROFILE_LEN + 32];
+        char label[PROFILE_LEN + 1];
+        copyUtf8(label, sizeof(label), s_snap.profile);
+        snprintf(text, sizeof(text), "| профіль: %s", label);
         setLabelIfChanged(s_statusProfile, text);
     }
     else
@@ -834,10 +1057,17 @@ static void refreshStatus()
         setLabelIfChanged(s_statusProfile, "");
     }
 
-    char link[48];
-    snprintf(link, sizeof(link), "tx %lu / rx %lu",
-             (unsigned long)g_link.txCount(), (unsigned long)g_link.rxCount());
-    setLabelIfChanged(s_statusLink, link);
+    // Годинник: час із ПК, між пакетами tele хвилини рахуються локально.
+    refreshClock();
+
+    // Лічильники обміну — унизу вкладки «Система».
+    if (s_systemCounters != nullptr)
+    {
+        char link[48];
+        snprintf(link, sizeof(link), "tx %lu / rx %lu",
+                 (unsigned long)g_link.txCount(), (unsigned long)g_link.rxCount());
+        setLabelIfChanged(s_systemCounters, link);
+    }
 
     if (s_snap.pcOnline)
     {
@@ -849,8 +1079,177 @@ static void refreshStatus()
     }
 }
 
+// Застосовує ігровий вигляд за профілем і повертає попередню вкладку
+// після виходу з гри. Викликається з tick() до refreshStatus/refreshDashboard.
+static void applyProfileSwitch()
+{
+    if (s_snap.profileTag[0] == '\0')
+    {
+        return;
+    }
+
+    bool changed = (strcmp(s_lastProfileTag, s_snap.profileTag) != 0);
+    if (!changed)
+    {
+        return;
+    }
+
+    copyUtf8(s_lastProfileTag, sizeof(s_lastProfileTag), s_snap.profileTag);
+    bool isGame = (strcmp(s_snap.profileTag, "game") == 0);
+
+    if (isGame && s_snap.autoSwitch)
+    {
+        if (!s_autoSwitched)
+        {
+            s_tabBeforeGame = s_active;
+        }
+
+        s_autoSwitched = true;
+        s_gameViewActive = true;
+
+        if (s_dashGame != nullptr)
+        {
+            lv_obj_clear_flag(s_dashGame, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        if (s_active != SCR_DASHBOARD)
+        {
+            activateTab(SCR_DASHBOARD, true);
+        }
+        else
+        {
+            refreshDashboard();
+        }
+
+        logLn("[UI] автоперемикання: ігровий вигляд");
+        return;
+    }
+
+    if (s_gameViewActive)
+    {
+        s_gameViewActive = false;
+
+        if (s_dashGame != nullptr)
+        {
+            lv_obj_add_flag(s_dashGame, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        if (s_autoSwitched)
+        {
+            s_autoSwitched = false;
+
+            if (s_active != s_tabBeforeGame)
+            {
+                activateTab(s_tabBeforeGame, true);
+            }
+            else
+            {
+                refreshDashboard();
+            }
+        }
+
+        logLn("[UI] автоперемикання: вихід з ігрового вигляду");
+    }
+}
+
+static void refreshGameView()
+{
+    if (s_dashGame == nullptr || !s_gameViewActive)
+    {
+        return;
+    }
+
+    if (s_snap.tele.valid)
+    {
+        const TelemetryView& t = s_snap.tele;
+        char text[64];
+
+        lv_bar_set_value(s_gameGpuBar, t.gpuLoad, LV_ANIM_OFF);
+        if (t.gpuEstimated)
+        {
+            if (t.gpuPower >= 0)
+            {
+                snprintf(text, sizeof(text), "%d%%  %d°C iGPU  %d Вт",
+                         t.gpuLoad, t.gpuTemp, t.gpuPower);
+            }
+            else
+            {
+                snprintf(text, sizeof(text), "%d%%  %d°C iGPU", t.gpuLoad, t.gpuTemp);
+            }
+        }
+        else
+        {
+            if (t.gpuPower >= 0)
+            {
+                snprintf(text, sizeof(text), "%d%%  %d°C  %d Вт", t.gpuLoad, t.gpuTemp, t.gpuPower);
+            }
+            else
+            {
+                snprintf(text, sizeof(text), "%d%%  %d°C", t.gpuLoad, t.gpuTemp);
+            }
+        }
+        setLabelIfChanged(s_gameGpuValue, text);
+        lv_obj_set_style_text_color(s_gameGpuValue,
+                                    lv_color_hex(tempColor(t.gpuTemp, GPU_TEMP_CRIT)), 0);
+    }
+
+    if (s_snap.net.valid)
+    {
+        const NetworkView& n = s_snap.net;
+        char text[96];
+
+        if (n.ping >= 0)
+        {
+            snprintf(text, sizeof(text), "ping %d мс", n.ping);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "ping N/A");
+        }
+        setLabelIfChanged(s_gamePingValue, text);
+
+        if (n.ip[0] != '\0')
+        {
+            if (n.country[0] != '\0')
+            {
+                snprintf(text, sizeof(text), "%s | %s", n.ip, n.country);
+            }
+            else
+            {
+                snprintf(text, sizeof(text), "%s", n.ip);
+            }
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "сервер: --");
+        }
+        setLabelIfChanged(s_gameServerValue, text);
+
+        // ASCII-роздільники: "·" та стрілки відсутні у шрифті 14.
+        if (n.app[0] != '\0')
+        {
+            snprintf(text, sizeof(text), "%s | DL:%.1f UL:%.1f МБ/с",
+                     n.app, (double)n.downloadMBps, (double)n.uploadMBps);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "DL:%.1f UL:%.1f МБ/с",
+                     (double)n.downloadMBps, (double)n.uploadMBps);
+        }
+        setLabelIfChanged(s_gameInfoValue, text);
+    }
+}
+
 static void refreshDashboard()
 {
+    // В ігровому вигляді звичайні рядки приховані: оновлюємо лише
+    // великі показники, інакше LVGL перемальовує невидиме.
+    if (s_gameViewActive)
+    {
+        refreshGameView();
+        return;
+    }
+
     if (!s_snap.tele.valid)
     {
         return;
@@ -858,21 +1257,48 @@ static void refreshDashboard()
 
     const TelemetryView& t = s_snap.tele;
 
-    lv_bar_set_value(s_cpuBar, t.cpuLoad, LV_ANIM_OFF);
     char text[64];
-    snprintf(text, sizeof(text), "%d%%  %d°C  %d МГц", t.cpuLoad, t.cpuTemp, t.cpuClk);
+
+    lv_bar_set_value(s_cpuBar, t.cpuLoad, LV_ANIM_OFF);
+    // Вати замість частоти. Якщо датчика потужності немає (ноутбук),
+    // блоку ват просто немає: ні "0 Вт", ні "N/A".
+    if (t.cpuPower >= 0)
+    {
+        snprintf(text, sizeof(text), "%d%%  %d°C  %d Вт", t.cpuLoad, t.cpuTemp, t.cpuPower);
+    }
+    else
+    {
+        snprintf(text, sizeof(text), "%d%%  %d°C", t.cpuLoad, t.cpuTemp);
+    }
     setLabelIfChanged(s_cpuLabel, text);
+    lv_obj_set_style_text_color(s_cpuLabel, lv_color_hex(tempColor(t.cpuTemp, CPU_TEMP_CRIT)), 0);
 
     lv_bar_set_value(s_gpuBar, t.gpuLoad, LV_ANIM_OFF);
     if (t.gpuEstimated)
     {
-        snprintf(text, sizeof(text), "%d%%  %d°C iGPU", t.gpuLoad, t.gpuTemp);
+        if (t.gpuPower >= 0)
+        {
+            snprintf(text, sizeof(text), "%d%%  %d°C iGPU  %d Вт",
+                     t.gpuLoad, t.gpuTemp, t.gpuPower);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "%d%%  %d°C iGPU", t.gpuLoad, t.gpuTemp);
+        }
     }
     else
     {
-        snprintf(text, sizeof(text), "%d%%  %d°C  %d МГц", t.gpuLoad, t.gpuTemp, t.gpuClk);
+        if (t.gpuPower >= 0)
+        {
+            snprintf(text, sizeof(text), "%d%%  %d°C  %d Вт", t.gpuLoad, t.gpuTemp, t.gpuPower);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "%d%%  %d°C", t.gpuLoad, t.gpuTemp);
+        }
     }
     setLabelIfChanged(s_gpuLabel, text);
+    lv_obj_set_style_text_color(s_gpuLabel, lv_color_hex(tempColor(t.gpuTemp, GPU_TEMP_CRIT)), 0);
 
     lv_bar_set_value(s_ramBar, t.ramPct, LV_ANIM_OFF);
     snprintf(text, sizeof(text), "%d%%  %.1f/%.1f ГБ",
@@ -905,21 +1331,23 @@ static void refreshDashboard()
             snprintf(pingText, sizeof(pingText), "ping N/A");
         }
 
+        // Лише ASCII: у lv_font_ui_14 немає "·", "↓" та "↑", і замість
+        // них малюються порожні прямокутники.
         if (n.app[0] != '\0' && n.country[0] != '\0')
         {
-            snprintf(text, sizeof(text), "%s · %s · %s · ↓%.1f ↑%.1f МБ/с",
+            snprintf(text, sizeof(text), "%s | %s | %s | DL:%.1f UL:%.1f МБ/с",
                      n.app, n.country, pingText,
                      (double)n.downloadMBps, (double)n.uploadMBps);
         }
         else if (n.app[0] != '\0')
         {
-            snprintf(text, sizeof(text), "%s · %s · ↓%.1f ↑%.1f МБ/с",
+            snprintf(text, sizeof(text), "%s | %s | DL:%.1f UL:%.1f МБ/с",
                      n.app, pingText,
                      (double)n.downloadMBps, (double)n.uploadMBps);
         }
         else
         {
-            snprintf(text, sizeof(text), "%s · ↓%.1f ↑%.1f МБ/с",
+            snprintf(text, sizeof(text), "%s | DL:%.1f UL:%.1f МБ/с",
                      pingText, (double)n.downloadMBps, (double)n.uploadMBps);
         }
         setLabelIfChanged(s_netSpeed, text);
@@ -1005,6 +1433,56 @@ static void refreshAudio()
     }
 }
 
+// Обкладинка: показуємо лише повністю прийняте зображення з тим самим
+// номером, що прийшов у media. Недописана обкладинка не потрапляє на екран.
+static void refreshAlbumArt()
+{
+    if (s_mediaArt == nullptr || s_artPixels == nullptr)
+    {
+        return;
+    }
+
+    int artId = s_snap.media.artId;
+
+    if (artId <= 0 && s_artShown != 0)
+    {
+        // ПК явно повідомив, що обкладинки немає: ховаємо зображення.
+        lv_obj_add_flag(s_mediaArt, LV_OBJ_FLAG_HIDDEN);
+        s_artShown = 0;
+        return;
+    }
+
+    // Новий трек уже прийшов, а обкладинка ще вантажиться: попередню
+    // картинку не прибираємо, інакше екран блимає порожнім квадратом.
+    if (artId <= 0 || s_snap.artReady != artId)
+    {
+        return;
+    }
+
+    if (s_artShown == artId)
+    {
+        return;
+    }
+
+    if (!g_state.copyArtPixels(artId, s_artPixels, ART_RAW_BYTES))
+    {
+        return;
+    }
+
+    s_artDsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+    s_artDsc.header.always_zero = 0;
+    s_artDsc.header.reserved = 0;
+    s_artDsc.header.w = ART_SIZE;
+    s_artDsc.header.h = ART_SIZE;
+    s_artDsc.data_size = (uint32_t)ART_RAW_BYTES;
+    s_artDsc.data = s_artPixels;
+
+    lv_img_set_src(s_mediaArt, &s_artDsc);
+    lv_obj_clear_flag(s_mediaArt, LV_OBJ_FLAG_HIDDEN);
+
+    s_artShown = artId;
+}
+
 static void refreshMedia()
 {
     if (!s_snap.media.valid)
@@ -1016,6 +1494,8 @@ static void refreshMedia()
                                         ? s_snap.media.title
                                         : "Немає треку");
     lv_label_set_text(s_mediaArtist, s_snap.media.artist);
+
+    refreshAlbumArt();
 
     if (s_snap.media.playing)
     {
@@ -1184,6 +1664,18 @@ void begin()
         return;
     }
 
+    // Пікселі обкладинки - у PSRAM: 12.8 КБ у внутрішній RAM зайві,
+    // а LVGL малює з цього буфера напряму, без копіювання.
+    s_artPixels = (uint8_t*)heap_caps_malloc(ART_RAW_BYTES, MALLOC_CAP_SPIRAM);
+    if (s_artPixels == nullptr)
+    {
+        logLn("[UI] НЕ ВДАЛОСЬ виділити буфер обкладинки в PSRAM");
+    }
+    else
+    {
+        memset(s_artPixels, 0, ART_RAW_BYTES);
+    }
+
     buildRoot();
     s_lastRefresh = millis();
 }
@@ -1215,6 +1707,10 @@ void tick()
     {
         s_lastRefresh = now;
         g_state.snapshot(&s_snap);
+
+        // Автоперемикання за профілем робимо до оновлення віджетів:
+        // воно може змінити активну вкладку.
+        applyProfileSwitch();
 
         // Оновлюємо лише те, що зараз видно: зайві перемальовки
         // на 40 МГц SPI помітно знижують плавність.

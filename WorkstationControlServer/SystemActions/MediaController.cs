@@ -1,29 +1,46 @@
-﻿using System.Runtime.InteropServices;
+using System;
+using System.Threading.Tasks;
+using Windows.Foundation;
+using Windows.Media.Control;
 
 namespace WorkstationControlServer.SystemActions
 {
     public class MediaController
     {
-        [DllImport("user32.dll")]
-        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
+        private GlobalSystemMediaTransportControlsSessionManager? _manager;
 
-        private const byte VK_MEDIA_NEXT_TRACK = 0xB0;
-        private const byte VK_MEDIA_PREV_TRACK = 0xB1;
-        private const byte VK_MEDIA_PLAY_PAUSE = 0xB3;
-
-        public void PlayPause()
+        public async void PlayPause()
         {
-            keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 0, 0);
+            await ExecuteAsync(session => session.TryTogglePlayPauseAsync());
         }
 
-        public void NextTrack()
+        public async void NextTrack()
         {
-            keybd_event(VK_MEDIA_NEXT_TRACK, 0, 0, 0);
+            await ExecuteAsync(session => session.TrySkipNextAsync());
         }
 
-        public void PrevTrack()
+        public async void PrevTrack()
         {
-            keybd_event(VK_MEDIA_PREV_TRACK, 0, 0, 0);
+            await ExecuteAsync(session => session.TrySkipPreviousAsync());
+        }
+
+        private async Task ExecuteAsync(
+            Func<GlobalSystemMediaTransportControlsSession, IAsyncOperation<bool>> action)
+        {
+            try
+            {
+                _manager ??= await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+
+                GlobalSystemMediaTransportControlsSession session = _manager.GetCurrentSession();
+                if (session != null)
+                {
+                    await action(session);
+                }
+            }
+            catch (Exception exception)
+            {
+                Console.WriteLine("Помилка керування медіа: " + exception.Message);
+            }
         }
     }
 }

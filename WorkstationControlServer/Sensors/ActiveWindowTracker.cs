@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -11,6 +12,9 @@ namespace WorkstationControlServer.Sensors
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
         public string GetActiveWindowTitle()
         {
@@ -25,26 +29,58 @@ namespace WorkstationControlServer.Sensors
             return "Невідоме вікно";
         }
 
-        public string DetermineProfile(string windowTitle)
+        public string GetActiveWindowProcessName()
         {
-            string lowerTitle = windowTitle.ToLower();
-
-            if (lowerTitle.Contains("counter-strike") ||
-                lowerTitle.Contains("cs2") ||
-                lowerTitle.Contains("valorant") ||
-                lowerTitle.Contains("rocket league") ||
-                lowerTitle.Contains("snowrunner") ||
-                lowerTitle.Contains("doom") ||
-                lowerTitle.Contains("call of duty"))
+            IntPtr handle = GetForegroundWindow();
+            if (handle == IntPtr.Zero)
             {
-                return "Ігровий (Пінг, GPU, FPS)";
+                return string.Empty;
             }
 
-            if (lowerTitle.Contains("visual studio") ||
-                lowerTitle.Contains("code") ||
-                lowerTitle.Contains("devenv"))
+            uint pid;
+            GetWindowThreadProcessId(handle, out pid);
+            if (pid == 0)
             {
-                return "Робочий (Медіа, ОЗП, CPU)";
+                return string.Empty;
+            }
+
+            try
+            {
+                using (Process process = Process.GetProcessById((int)pid))
+                {
+                    return process.ProcessName;
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        // Профіль визначаємо за процесом, а не за заголовком: слово "code" є в багатьох заголовках
+        public string DetermineProfile(string processName)
+        {
+            if (string.IsNullOrEmpty(processName))
+            {
+                return "Стандартний (Головне меню)";
+            }
+
+            switch (processName.ToLowerInvariant())
+            {
+                case "cs2":
+                case "valorant":
+                case "rocketleague":
+                case "snowrunner":
+                case "doometernal":
+                case "cod":
+                case "modernwarfare":
+                    return "Ігровий (Пінг, GPU, FPS)";
+
+                case "devenv":
+                case "code":
+                case "rider":
+                case "idea64":
+                    return "Робочий (Медіа, ОЗП, CPU)";
             }
 
             return "Стандартний (Головне меню)";
