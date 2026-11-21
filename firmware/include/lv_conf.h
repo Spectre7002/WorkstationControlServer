@@ -413,7 +413,11 @@
 #define LV_FONT_FMT_TXT_LARGE 0
 
 /*Enables/disables support for compressed fonts.*/
-#define LV_USE_FONT_COMPRESSED 0
+/* Шрифти lv_font_ui_* згенеровані lv_font_conv зі стисненням:
+ * у них bitmap_format = LV_FONT_FMT_TXT_COMPRESSED (значення 1).
+ * Без цього прапорця LVGL пише в лог попередження і не малює ЖОДНОГО
+ * глифа - текст на екрані відсутній повністю. */
+#define LV_USE_FONT_COMPRESSED 1
 
 /*Enable subpixel rendering*/
 #define LV_USE_FONT_SUBPX 0

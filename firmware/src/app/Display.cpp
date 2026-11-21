@@ -38,13 +38,23 @@ void begin()
     s_lcd.setRotation(LGFX_ROTATION);
     s_lcd.setBrightness(255);
 
+    logf("[DISP] панель %dx%d, invert=%d, write_depth=%d",
+         (int)s_lcd.width(), (int)s_lcd.height(),
+         LGFX_INVERT != 0 ? 1 : 0,
+         (int)s_lcd.getPanel()->getWriteDepth());
+
+    // Калібрування лежить у NVS (namespace touchcal, ключ cal) - той самий
+    // запис, що робить touch_test. Без нього працює наближене перетворення.
     if (!touchcal::load(&s_affine))
     {
-        logLn("[UI] калібрування тача не знайдено, працює аварійне перетворення");
+        logLn("[TOUCH] калібрування в NVS (touchcal/cal) НЕ знайдено, "
+              "працює аварійне перетворення, прогнати touch_test");
     }
     else
     {
-        logLn("[UI] калібрування тача завантажено з NVS");
+        logf("[TOUCH] калібрування з NVS: a=%.6f b=%.6f c=%.2f d=%.6f e=%.6f f=%.2f",
+             s_affine.a, s_affine.b, s_affine.c,
+             s_affine.d, s_affine.e, s_affine.f);
     }
 }
 

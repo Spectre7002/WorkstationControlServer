@@ -994,8 +994,16 @@ static void dispFlush(lv_disp_drv_t* drv, const lv_area_t* area, lv_color_t* col
     lv_disp_flush_ready(drv);
 }
 
+// Стан логу натискань: поза колбеком, щоб скидатись і на відпусканні.
+static uint32_t s_touchLastLogMs = 0;
+static int32_t  s_touchLastX = -1;
+static int32_t  s_touchLastY = -1;
+static bool     s_touchWasPressed = false;
+
 static void touchRead(lv_indev_drv_t* drv, lv_indev_data_t* data)
 {
+    (void)drv;
+
     int32_t x = 0;
     int32_t y = 0;
 
@@ -1004,10 +1012,34 @@ static void touchRead(lv_indev_drv_t* drv, lv_indev_data_t* data)
         data->state = LV_INDEV_STATE_PRESSED;
         data->point.x = (lv_coord_t)x;
         data->point.y = (lv_coord_t)y;
+
+        // Лог натискань у USB CDC: показує, чи доходить тач до LVGL
+        // і чи застосоване калібрування з NVS. Обмежено за частотою,
+        // щоб не залити порт під час утримання пальця.
+        uint32_t now = millis();
+        bool moved = (x - s_touchLastX > 3) || (s_touchLastX - x > 3) ||
+                     (y - s_touchLastY > 3) || (s_touchLastY - y > 3);
+
+        if (!s_touchWasPressed || (now - s_touchLastLogMs >= 150 && moved))
+        {
+            s_touchLastLogMs = now;
+            s_touchLastX = x;
+            s_touchLastY = y;
+            logf("[TOUCH] x=%ld y=%ld", (long)x, (long)y);
+        }
+
+        s_touchWasPressed = true;
     }
     else
     {
         data->state = LV_INDEV_STATE_RELEASED;
+
+        if (s_touchWasPressed)
+        {
+            s_touchWasPressed = false;
+            logf("[TOUCH] released (last x=%ld y=%ld)",
+                 (long)s_touchLastX, (long)s_touchLastY);
+        }
     }
 }
 
@@ -1092,6 +1124,19 @@ void tick()
     if (s_root == nullptr)
     {
         return;
+    }
+
+    // LV_TICK_CUSTOM = 0, тому LVGL НЕ бере час сам: без lv_tick_inc()
+    // таймери не спрацьовують, lv_timer_handler() нічого не робить,
+    // і жодне натискання не обробляється (кнопки "мертві").
+    // Функція сама рахує різницю від попереднього виклику.
+    static uint32_t s_lastTickMs = 0;
+    uint32_t nowMs = millis();
+    uint32_t elapsed = nowMs - s_lastTickMs;
+    if (elapsed > 0)
+    {
+        s_lastTickMs = nowMs;
+        lv_tick_inc(elapsed);
     }
 
     lv_timer_handler();
