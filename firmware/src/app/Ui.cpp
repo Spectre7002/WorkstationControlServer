@@ -51,15 +51,10 @@ static constexpr uint32_t COL_TEMP_CRIT = 0xF87171;  // >= порога комп
 static constexpr int CPU_TEMP_CRIT = 83;
 static constexpr int GPU_TEMP_CRIT = 80;
 
-// Температура здорового стану залежить від компонента: у GPU поріг
-// критичної нижчий, ніж у CPU.
+// Колір за нагрівом. Викликається лише з appendTemp, яка сама
+// відсіює випадок "датчика немає", тому нуль тут не обробляється.
 static uint32_t tempColor(int tempCelsius, int critThreshold)
 {
-    if (tempCelsius <= 0)
-    {
-        return COL_TEXT_DIM;
-    }
-
     if (tempCelsius >= critThreshold)
     {
         return COL_TEMP_CRIT;
@@ -71,6 +66,59 @@ static uint32_t tempColor(int tempCelsius, int critThreshold)
     }
 
     return COL_TEMP_OK;
+}
+
+// snprintf повертає потрібну довжину навіть тоді, коли рядок обрізано.
+// Без затискання наступний запис вийшов би за межі буфера.
+static int clampPos(int pos, size_t size)
+{
+    if (size == 0)
+    {
+        return 0;
+    }
+
+    if (pos < 0)
+    {
+        return 0;
+    }
+
+    return ((size_t)pos < size) ? pos : (int)(size - 1);
+}
+
+// Дописує у рядок фрагмент з температурою, пофарбований ТІЛЬКИ він:
+// LVGL 8.3 розуміє "#RRGGBB текст#" і фарбує лише цей відрізок.
+// Раніше колір ставився на весь label, і разом з температурою зеленіли
+// відсоток завантаження та вати, а при відсутньому датчику вся строка,
+// включно з валідними %, ставала сірою. Тут цього немає.
+//
+// temp <= 0 (датчика немає) дає нейтральний "--°C" без маркерів кольору,
+// щоб решта рядка зберегла звичайний колір тексту.
+static int appendTemp(char* text, size_t size, int pos, int temp, int critThreshold)
+{
+    if (text == nullptr || size == 0 || pos < 0 || (size_t)pos >= size)
+    {
+        return pos;
+    }
+
+    size_t room = size - (size_t)pos;
+    int written;
+
+    if (temp <= 0)
+    {
+        written = snprintf(text + pos, room, "  --°C");
+    }
+    else
+    {
+        written = snprintf(text + pos, room, "  #%06X %d°C#",
+                           (unsigned)tempColor(temp, critThreshold), temp);
+    }
+
+    if (written < 0)
+    {
+        return pos;
+    }
+
+    return clampPos(pos + written, size);
 }
 
 enum Screen : uint8_t
@@ -497,6 +545,9 @@ static lv_obj_t* makeMetricRow(lv_obj_t* parent, const char* title, uint32_t col
     lv_obj_t* value = makeLabel(row, &lv_font_ui_20, COL_TEXT);
     lv_label_set_text(value, "--");
     lv_obj_align(value, LV_ALIGN_TOP_RIGHT, 0, 0);
+    // CPU і GPU фарбують лише фрагмент температури через "#RRGGBB ... #".
+    // Без цього маркери друкувалися б як звичайний текст.
+    lv_label_set_recolor(value, true);
 
     lv_obj_t* bar = lv_bar_create(row);
     lv_obj_set_width(bar, SCREEN_W - 16 - 16);
@@ -611,6 +662,8 @@ static void buildDashboard()
 
     s_gameGpuValue = makeLabel(gpuPanel, &lv_font_ui_28, COL_TEXT);
     lv_label_set_text(s_gameGpuValue, "--");
+    // Тут теж фарбується лише температура, тому потрібен recolor.
+    lv_label_set_recolor(s_gameGpuValue, true);
     lv_obj_set_pos(s_gameGpuValue, 0, 26);
 
     s_gameGpuBar = lv_bar_create(gpuPanel);
@@ -1162,35 +1215,34 @@ static void refreshGameView()
     if (s_snap.tele.valid)
     {
         const TelemetryView& t = s_snap.tele;
-        char text[64];
+        // #RRGGBB і "#" додають 9 символів на температуру.
+        char text[96];
 
         lv_bar_set_value(s_gameGpuBar, t.gpuLoad, LV_ANIM_OFF);
+
+        // Колір — тільки на фрагменті температури, решта рядка
+        // залишається звичайним кольором тексту.
+        int pos = snprintf(text, sizeof(text), "%d%%", t.gpuLoad);
+        if (pos < 0 || (size_t)pos >= sizeof(text))
+        {
+            pos = 0;
+            text[0] = '\0';
+        }
+
+        pos = appendTemp(text, sizeof(text), pos, t.gpuTemp, GPU_TEMP_CRIT);
+
         if (t.gpuEstimated)
         {
-            if (t.gpuPower >= 0)
-            {
-                snprintf(text, sizeof(text), "%d%%  %d°C iGPU  %d Вт",
-                         t.gpuLoad, t.gpuTemp, t.gpuPower);
-            }
-            else
-            {
-                snprintf(text, sizeof(text), "%d%%  %d°C iGPU", t.gpuLoad, t.gpuTemp);
-            }
+            int written = snprintf(text + pos, sizeof(text) - (size_t)pos, " iGPU");
+            pos = clampPos(pos + written, sizeof(text));
         }
-        else
+
+        if (t.gpuPower >= 0)
         {
-            if (t.gpuPower >= 0)
-            {
-                snprintf(text, sizeof(text), "%d%%  %d°C  %d Вт", t.gpuLoad, t.gpuTemp, t.gpuPower);
-            }
-            else
-            {
-                snprintf(text, sizeof(text), "%d%%  %d°C", t.gpuLoad, t.gpuTemp);
-            }
+            snprintf(text + pos, sizeof(text) - (size_t)pos, "  %d Вт", t.gpuPower);
         }
+
         setLabelIfChanged(s_gameGpuValue, text);
-        lv_obj_set_style_text_color(s_gameGpuValue,
-                                    lv_color_hex(tempColor(t.gpuTemp, GPU_TEMP_CRIT)), 0);
     }
 
     if (s_snap.net.valid)
@@ -1257,48 +1309,55 @@ static void refreshDashboard()
 
     const TelemetryView& t = s_snap.tele;
 
-    char text[64];
+    // #RRGGBB і "#" додають 9 символів на кожну температуру, тому
+    // буфер більший за значення, які реально друкуються.
+    char text[96];
 
     lv_bar_set_value(s_cpuBar, t.cpuLoad, LV_ANIM_OFF);
     // Вати замість частоти. Якщо датчика потужності немає (ноутбук),
     // блоку ват просто немає: ні "0 Вт", ні "N/A".
-    if (t.cpuPower >= 0)
+    // Колір ставиться лише на фрагмент температури (appendTemp),
+    // решта рядка лишається звичайним кольором тексту.
     {
-        snprintf(text, sizeof(text), "%d%%  %d°C  %d Вт", t.cpuLoad, t.cpuTemp, t.cpuPower);
-    }
-    else
-    {
-        snprintf(text, sizeof(text), "%d%%  %d°C", t.cpuLoad, t.cpuTemp);
+        int pos = snprintf(text, sizeof(text), "%d%%", t.cpuLoad);
+        if (pos < 0 || (size_t)pos >= sizeof(text))
+        {
+            pos = 0;
+            text[0] = '\0';
+        }
+
+        pos = appendTemp(text, sizeof(text), pos, t.cpuTemp, CPU_TEMP_CRIT);
+
+        if (t.cpuPower >= 0)
+        {
+            snprintf(text + pos, sizeof(text) - (size_t)pos, "  %d Вт", t.cpuPower);
+        }
     }
     setLabelIfChanged(s_cpuLabel, text);
-    lv_obj_set_style_text_color(s_cpuLabel, lv_color_hex(tempColor(t.cpuTemp, CPU_TEMP_CRIT)), 0);
 
     lv_bar_set_value(s_gpuBar, t.gpuLoad, LV_ANIM_OFF);
-    if (t.gpuEstimated)
     {
+        int pos = snprintf(text, sizeof(text), "%d%%", t.gpuLoad);
+        if (pos < 0 || (size_t)pos >= sizeof(text))
+        {
+            pos = 0;
+            text[0] = '\0';
+        }
+
+        pos = appendTemp(text, sizeof(text), pos, t.gpuTemp, GPU_TEMP_CRIT);
+
+        if (t.gpuEstimated)
+        {
+            int written = snprintf(text + pos, sizeof(text) - (size_t)pos, " iGPU");
+            pos = clampPos(pos + written, sizeof(text));
+        }
+
         if (t.gpuPower >= 0)
         {
-            snprintf(text, sizeof(text), "%d%%  %d°C iGPU  %d Вт",
-                     t.gpuLoad, t.gpuTemp, t.gpuPower);
-        }
-        else
-        {
-            snprintf(text, sizeof(text), "%d%%  %d°C iGPU", t.gpuLoad, t.gpuTemp);
-        }
-    }
-    else
-    {
-        if (t.gpuPower >= 0)
-        {
-            snprintf(text, sizeof(text), "%d%%  %d°C  %d Вт", t.gpuLoad, t.gpuTemp, t.gpuPower);
-        }
-        else
-        {
-            snprintf(text, sizeof(text), "%d%%  %d°C", t.gpuLoad, t.gpuTemp);
+            snprintf(text + pos, sizeof(text) - (size_t)pos, "  %d Вт", t.gpuPower);
         }
     }
     setLabelIfChanged(s_gpuLabel, text);
-    lv_obj_set_style_text_color(s_gpuLabel, lv_color_hex(tempColor(t.gpuTemp, GPU_TEMP_CRIT)), 0);
 
     lv_bar_set_value(s_ramBar, t.ramPct, LV_ANIM_OFF);
     snprintf(text, sizeof(text), "%d%%  %.1f/%.1f ГБ",
