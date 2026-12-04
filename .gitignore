@@ -10,3 +10,7 @@ WorkstationControlServer/logs/
 # Сміття інструментів
 node_modules/
 __pycache__/
+
+# Повне вивантаження коду (генерується tools/export_all_code.py)
+combined_code.md
+combined_code.txt
