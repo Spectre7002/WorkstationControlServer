@@ -18,10 +18,10 @@ namespace WorkstationControlServer.Communication
         private static readonly TimeSpan PingInterval = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan ProcsInterval = TimeSpan.FromSeconds(2);
 
-        // Обкладинка: один шматок за раз, не частіше ніж раз на 40 мс.
+        // Обкладинка: один шматок за раз, не частіше ніж раз на 50 мс.
         // Рядок з 512 байт даних - це ~730 байт JSON, тобто ~65 мс на
         // 921600 бод; частіше слати сенсу немає, порт і так зайнятий.
-        private static readonly TimeSpan ArtInterval = TimeSpan.FromMilliseconds(40);
+        private static readonly TimeSpan ArtInterval = TimeSpan.FromMilliseconds(50);
 
         private readonly ServerCore _core;
         private readonly SerialManager _serial;
@@ -39,7 +39,6 @@ namespace WorkstationControlServer.Communication
         private bool _hasAudio;
         private List<AudioSessionInfo> _sessions = new List<AudioSessionInfo>();
         private TrackState? _track;
-        private string _profile = string.Empty;
 
         // Вікно, протягом якого не відправляємо назад те, що прийшло з ESP.
         // ПК опитує гучність раз на секунду, тому підтвердження може прийти
@@ -52,7 +51,6 @@ namespace WorkstationControlServer.Communication
         private string _lastVolumeJson = string.Empty;
         private string _lastAppsJson = string.Empty;
         private string _lastMediaJson = string.Empty;
-        private string _lastProfile = string.Empty;
         private DateTime _lastVolumeSent = DateTime.MinValue;
         private DateTime _lastProcsSent = DateTime.MinValue;
         private DateTime _lastSend = DateTime.MinValue;
@@ -84,7 +82,6 @@ namespace WorkstationControlServer.Communication
             _core.MicChanged += Core_MicChanged;
             _core.AppAudioChanged += Core_AppAudioChanged;
             _core.TrackChanged += Core_TrackChanged;
-            _core.ProfileChanged += Core_ProfileChanged;
             _core.ProcessesUpdated += Core_ProcessesUpdated;
 
             _serial.ConnectionChanged += Serial_ConnectionChanged;
@@ -95,7 +92,7 @@ namespace WorkstationControlServer.Communication
 
         private static bool IsTelemetryPage(string page)
         {
-            return page == "all" || page == "dashboard" || page == "game";
+            return page == "all" || page == "dashboard";
         }
 
         private static bool IsAudioPage(string page)
@@ -124,6 +121,8 @@ namespace WorkstationControlServer.Communication
         // Відкриття CH340 може перезапустити ESP, тому снимок шлемо і на hello від плати.
         private void SendSnapshot()
         {
+            byte[]? art;
+
             lock (_sync)
             {
                 // ESP перезапустилась і нічого не памʼятає про обкладинку:
@@ -133,15 +132,17 @@ namespace WorkstationControlServer.Communication
                 _artBeginSent = false;
                 _artShownId = 0;
 
+                // Читання _track - під м'ютексом: інакше є гонка з
+                // Core_TrackChanged, який пише _track з іншого потоку.
+                art = _track?.AlbumArt;
+
                 Send(Protocol.Hello(), SendPriority.High);
                 SendVolume(true);
                 SendApps(true);
                 SendMedia(true);
-                SendProfile(true);
             }
 
             // Обкладинку після перепідключення надсилаємо знову.
-            byte[]? art = _track?.AlbumArt;
             if (art != null && art.Length > 0)
             {
                 StartArtDecode(art);
@@ -176,6 +177,14 @@ namespace WorkstationControlServer.Communication
             switch (command.Type)
             {
                 case EspCommandType.Hello:
+                    // Плата тільки-но підключилася й ще не обрала сторінку:
+                    // ставимо dashboard, щоб сервер одразу почав надсилати
+                    // телеметрію без ручного перемикання вкладок.
+                    if (_core.ActivePage == "none")
+                    {
+                        _core.SetActivePage("dashboard");
+                    }
+
                     SendSnapshot();
                     break;
 
@@ -205,6 +214,9 @@ namespace WorkstationControlServer.Communication
                     {
                         _isMuted = command.Flag;
                         _lastVolumeJson = Protocol.Volume(_volume, _isMuted, _isMicMuted);
+                        // Вікно придушення відлуння: фонове опитування не має
+                        // відкотити стан кнопки на платі до завершення COM-виклику.
+                        _suppressVolumeEchoUntil = DateTime.UtcNow + EchoWindow;
                     }
 
                     _core.SetMute(CommandSource.Device, command.Flag);
@@ -215,6 +227,7 @@ namespace WorkstationControlServer.Communication
                     {
                         _isMicMuted = command.Flag;
                         _lastVolumeJson = Protocol.Volume(_volume, _isMuted, _isMicMuted);
+                        _suppressVolumeEchoUntil = DateTime.UtcNow + EchoWindow;
                     }
 
                     _core.SetMicMute(CommandSource.Device, command.Flag);
@@ -232,6 +245,11 @@ namespace WorkstationControlServer.Communication
                     break;
 
                 case EspCommandType.AppMute:
+                    lock (_sync)
+                    {
+                        _suppressAppsEchoUntil = DateTime.UtcNow + EchoWindow;
+                    }
+
                     _core.SetAppMute(CommandSource.Device, command.Name, command.Flag);
                     break;
 
@@ -356,6 +374,15 @@ namespace WorkstationControlServer.Communication
             lock (_sync)
             {
                 _isMicMuted = isMuted;
+
+                // Підтвердження власної зміни мікрофона на ESP не потрібне:
+                // поки палець на екрані, echo-вікно придушує повернення стану.
+                if (DateTime.UtcNow < _suppressVolumeEchoUntil)
+                {
+                    _lastVolumeJson = Protocol.Volume(_volume, _isMuted, _isMicMuted);
+                    return;
+                }
+
                 SendVolume(false);
             }
         }
@@ -400,15 +427,6 @@ namespace WorkstationControlServer.Communication
             StartArtDecode(track.AlbumArt);
         }
 
-        private void Core_ProfileChanged(string windowTitle, string processName, string profile)
-        {
-            lock (_sync)
-            {
-                _profile = profile;
-                SendProfile(false);
-            }
-        }
-
         // Декодування JPEG/PNG і масштабування - не для UI-потоку,
         // тому обкладинка готується у фоновій задачі.
         private void StartArtDecode(byte[]? source)
@@ -422,6 +440,10 @@ namespace WorkstationControlServer.Communication
             {
                 lock (_sync)
                 {
+                    // Нове покоління: фонове декодування попереднього треку
+                    // не має права перезаписати порожню обкладинку після
+                    // перемикання на трек без зображення.
+                    _artGeneration++;
                     _artPending = null;
                     _artOffset = 0;
                     _artTotal = 0;
@@ -548,23 +570,6 @@ namespace WorkstationControlServer.Communication
 
             _lastMediaJson = json;
             Send(json, priority);
-        }
-
-        private void SendProfile(bool force)
-        {
-            if (string.IsNullOrEmpty(_profile))
-            {
-                return;
-            }
-
-            string token = Protocol.ProfileToken(_profile);
-            if (!force && token == _lastProfile)
-            {
-                return;
-            }
-
-            _lastProfile = token;
-            Send(Protocol.Profile(_profile, _core.Config.AutoSwitchGameProfile), SendPriority.Normal);
         }
 
         // Обкладинка має найнижчий пріоритет, тому повний цикл передачі
@@ -728,7 +733,6 @@ namespace WorkstationControlServer.Communication
             _core.MicChanged -= Core_MicChanged;
             _core.AppAudioChanged -= Core_AppAudioChanged;
             _core.TrackChanged -= Core_TrackChanged;
-            _core.ProfileChanged -= Core_ProfileChanged;
             _core.ProcessesUpdated -= Core_ProcessesUpdated;
 
             _serial.ConnectionChanged -= Serial_ConnectionChanged;

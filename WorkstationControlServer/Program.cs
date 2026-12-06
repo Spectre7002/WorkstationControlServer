@@ -68,11 +68,11 @@ namespace WorkstationControlServer
                 return;
             }
 
+            string targetInstallerPath = null;
+            bool isTempFile = false;
+
             try
             {
-                string targetInstallerPath = null;
-                bool isTempFile = false;
-
                 Assembly assembly = Assembly.GetExecutingAssembly();
                 string resourceName = null;
                 string[] resourceNames = assembly.GetManifestResourceNames();
@@ -139,16 +139,30 @@ namespace WorkstationControlServer
                     {
                         proc?.WaitForExit();
                     }
-
-                    if (isTempFile && File.Exists(targetInstallerPath))
-                    {
-                        File.Delete(targetInstallerPath);
-                    }
                 }
             }
             catch (Exception ex)
             {
                 Log.Error("встановлення драйвера PawnIO", ex);
+            }
+            finally
+            {
+                // Тимчасовий інсталятор видаляємо завжди: навіть якщо запуск
+                // драйвера упав або перервався, temp-файл не має лишатися.
+                if (isTempFile && !string.IsNullOrEmpty(targetInstallerPath))
+                {
+                    try
+                    {
+                        if (File.Exists(targetInstallerPath))
+                        {
+                            File.Delete(targetInstallerPath);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error("видалення тимчасового інсталятора PawnIO", ex);
+                    }
+                }
             }
         }
     }

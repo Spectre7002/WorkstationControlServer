@@ -20,7 +20,6 @@ namespace WorkstationControlServer
     {
         private ServerCore _core;
 
-        private TextBox _txtProfile;
         private TextBox _txtLog;
         private TextBox _txtTasks;
         private TextBox _txtNetwork;
@@ -83,7 +82,6 @@ namespace WorkstationControlServer
             _core.MicChanged += Core_MicChanged;
             _core.AppAudioChanged += Core_AppAudioChanged;
             _core.TrackChanged += Core_TrackChanged;
-            _core.ProfileChanged += Core_ProfileChanged;
             _core.ProcessesUpdated += Core_ProcessesUpdated;
 
             _serial = new SerialManager();
@@ -125,6 +123,9 @@ namespace WorkstationControlServer
             exitItem.Click += new EventHandler(TrayExit_Click);
 
             _trayMenu = new ContextMenuStrip();
+            // Список портів оновлюємо під час відкриття меню: адаптер,
+            // підключений після старту програми, теж має бути доступним.
+            _trayMenu.Opening += new System.ComponentModel.CancelEventHandler(TrayMenu_Opening);
             _trayMenu.Items.Add(showItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_trayPortMenu);
@@ -171,6 +172,11 @@ namespace WorkstationControlServer
             _trayPortMenu.Enabled = _cmbPort != null;
         }
 
+        private void TrayMenu_Opening(object? sender, System.ComponentModel.CancelEventArgs e)
+        {
+            RefreshTrayPortMenu();
+        }
+
         private void TrayPort_Click(object? sender, EventArgs e)
         {
             ToolStripMenuItem? item = sender as ToolStripMenuItem;
@@ -190,8 +196,11 @@ namespace WorkstationControlServer
                 _btnConnect.Text = "Підключити";
             }
 
-            int index = port.Length == 0 ? 0 : _cmbPort.Items.IndexOf(port);
-            _cmbPort.SelectedIndex = index >= 0 ? index : 0;
+            // Актуальний список COM-портів на момент кліку: адаптер, який
+            // з'явився після Form1_Shown, обирається за іменем, а не
+            // скидається на «Авто».
+            RefreshPorts(port);
+            SetPort(port);
 
             if (wasRunning)
             {
@@ -258,6 +267,12 @@ namespace WorkstationControlServer
                 WindowState = FormWindowState.Normal;
             }
 
+            _core.UiHidden = false;
+
+            // Вікно було приховане у треї: аудіо та медіа не оновлювалися,
+            // тому повторно публікуємо актуальний кеш стану в UI.
+            _core.RequestUiRefresh();
+
             Activate();
             BringToFront();
         }
@@ -269,6 +284,8 @@ namespace WorkstationControlServer
             _picAlbumArt.Image?.Dispose();
             _picAlbumArt.Image = null;
             _rtbEspLog.Clear();
+
+            _core.UiHidden = true;
 
             Hide();
 
@@ -338,18 +355,9 @@ namespace WorkstationControlServer
 
             // ================= ЛІВА КОЛОНКА =================
 
-            _txtProfile = new TextBox();
-            _txtProfile.Top = 90;
-            _txtProfile.Left = 20;
-            _txtProfile.Width = 550;
-            _txtProfile.Height = 30;
-            _txtProfile.ReadOnly = true;
-            _txtProfile.Text = "Профіль ESP32: Завантаження...";
-            this.Controls.Add(_txtProfile);
-
             _txtLog = new TextBox();
             _txtLog.Multiline = true;
-            _txtLog.Top = 128;
+            _txtLog.Top = 90;
             _txtLog.Left = 20;
             _txtLog.Width = 550;
             _txtLog.Height = 250;
@@ -546,6 +554,8 @@ namespace WorkstationControlServer
             _cmbPort.Width = 110;
             _cmbPort.Height = 30;
             _cmbPort.DropDownStyle = ComboBoxStyle.DropDownList;
+            // Лише зміна користувачем: RefreshPorts міняє індекс програмно.
+            _cmbPort.SelectionChangeCommitted += new EventHandler(CmbPort_SelectionChangeCommitted);
             espPanel.Controls.Add(_cmbPort);
 
             _btnConnect = new Button();
@@ -618,6 +628,7 @@ namespace WorkstationControlServer
         private void Form1_Shown(object sender, EventArgs e)
         {
             RefreshPorts();
+            _core.UiHidden = UiHidden;
             _core.Start();
 
             // Стан автозапуску читаємо після показу вікна: schtasks
@@ -635,6 +646,13 @@ namespace WorkstationControlServer
 
         private void RefreshPorts()
         {
+            RefreshPorts(string.Empty);
+        }
+
+        // desiredPort лише показує конкретний порт (наприклад, обраний у
+        // меню трею); запис у settings.json робить викликач через SetPort.
+        private void RefreshPorts(string desiredPort)
+        {
             _cmbPort.Items.Clear();
             _cmbPort.Items.Add("Авто (CH340)");
 
@@ -643,7 +661,12 @@ namespace WorkstationControlServer
                 _cmbPort.Items.Add(port);
             }
 
-            string preferred = _core.Config.Port;
+            string preferred = desiredPort;
+            if (string.IsNullOrEmpty(preferred))
+            {
+                preferred = _core.Config.Port;
+            }
+
             if (string.IsNullOrEmpty(preferred))
             {
                 preferred = SerialManager.FindCh340Port() ?? string.Empty;
@@ -651,6 +674,26 @@ namespace WorkstationControlServer
 
             int index = preferred.Length > 0 ? _cmbPort.Items.IndexOf(preferred) : 0;
             _cmbPort.SelectedIndex = index >= 0 ? index : 0;
+        }
+
+        // Порт — єдина настройка, яку користувач міняє в UI або треї,
+        // тому зберігаємо її у settings.json одразу.
+        private void SetPort(string port)
+        {
+            if (_core.Config.Port == port)
+            {
+                return;
+            }
+
+            _core.Config.Port = port;
+            _core.Config.Save();
+        }
+
+        private void CmbPort_SelectionChangeCommitted(object? sender, EventArgs e)
+        {
+            SetPort(_cmbPort.SelectedIndex <= 0
+                ? string.Empty
+                : (_cmbPort.SelectedItem as string ?? string.Empty));
         }
 
         private void BtnConnect_Click(object? sender, EventArgs e)
@@ -764,17 +807,26 @@ namespace WorkstationControlServer
         // окремий нативний буфер на весь текст.
         private void TrimEspLog()
         {
-            if (_rtbEspLog.Lines.Length <= EspLogMaxLines)
+            int lineCount = _rtbEspLog.Lines.Length;
+            if (lineCount <= EspLogMaxLines)
             {
                 return;
             }
 
-            string[] lines = _rtbEspLog.Lines;
-            int keep = EspLogMaxLines;
-            string[] tail = new string[keep];
-            Array.Copy(lines, lines.Length - keep, tail, 0, keep);
+            // Видаляємо зайві верхні рядки через виділення: присвоєння
+            // _rtbEspLog.Lines стирає RTF і всі кольори, а видалення
+            // тексту зберігає форматування решти рядків.
+            int excess = lineCount - EspLogMaxLines;
+            int cutIndex = _rtbEspLog.GetFirstCharIndexFromLine(excess);
+            if (cutIndex <= 0)
+            {
+                return;
+            }
 
-            _rtbEspLog.Lines = tail;
+            _rtbEspLog.SelectionStart = 0;
+            _rtbEspLog.SelectionLength = cutIndex;
+            _rtbEspLog.SelectedText = string.Empty;
+
             _rtbEspLog.SelectionStart = _rtbEspLog.TextLength;
             _rtbEspLog.SelectionLength = 0;
         }
@@ -829,7 +881,11 @@ namespace WorkstationControlServer
 
         private void BtnSleep_Click(object sender, EventArgs e)
         {
-            _core.SleepPC(CommandSource.Form);
+            DialogResult dialogResult = MessageBox.Show("Перевести комп'ютер у сон?", "Підтвердження", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (dialogResult == DialogResult.Yes)
+            {
+                _core.SleepPC(CommandSource.Form);
+            }
         }
 
         private void BtnShutdown_Click(object sender, EventArgs e)
@@ -918,7 +974,7 @@ namespace WorkstationControlServer
         {
             PostToUi(() =>
             {
-                if (appName == "Немає активних програм")
+                if (appName == NetworkMonitor.NoActiveApp)
                 {
                     _lastPingStr = "Очікування ігрової активності...";
                 }
@@ -950,11 +1006,6 @@ namespace WorkstationControlServer
         private void Core_TrackChanged(TrackState track)
         {
             PostToUi(() => RenderTrack(track));
-        }
-
-        private void Core_ProfileChanged(string windowTitle, string processName, string profile)
-        {
-            PostToUi(() => RenderProfile(windowTitle, processName, profile));
         }
 
         private void Core_ProcessesUpdated(List<ProcessInfo> processes)
@@ -1024,17 +1075,6 @@ namespace WorkstationControlServer
             _txtNetwork.Text = _lastPingStr + string.Format("\r\n\r\nЗавантаження: {0:0.0} MB/s | Віддача: {1:0.0} MB/s", _downloadMBps, _uploadMBps);
         }
 
-        private void RenderProfile(string windowTitle, string processName, string profile)
-        {
-            if (UiHidden)
-            {
-                return;
-            }
-
-            _txtProfile.Text = string.Format("Вікно: {0}  |  Процес: {1}  |  Профіль ESP32: {2}", windowTitle, processName, profile);
-        }
-
-
         private void RenderMasterAudio(float volume, bool isMuted)
         {
             if (UiHidden)
@@ -1050,6 +1090,11 @@ namespace WorkstationControlServer
 
         private void RenderMic(bool isMuted)
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             _isUpdatingFromSystem = true;
             _chkMicMute.Checked = isMuted;
             _isUpdatingFromSystem = false;
@@ -1057,6 +1102,11 @@ namespace WorkstationControlServer
 
         private void RenderApps(List<AudioSessionInfo> currentSessions)
         {
+            if (UiHidden)
+            {
+                return;
+            }
+
             List<string> namesToRemove = new List<string>();
             foreach (string existingName in _appPanels.Keys)
             {
@@ -1074,8 +1124,11 @@ namespace WorkstationControlServer
 
             foreach (string name in namesToRemove)
             {
-                _pnlApps.Controls.Remove(_appPanels[name]);
+                Panel panel = _appPanels[name];
+                _pnlApps.Controls.Remove(panel);
                 _appPanels.Remove(name);
+                // Без Dispose закрита аудіосесія лишає HWND та GDI-дескриптори.
+                panel.Dispose();
             }
 
             foreach (AudioSessionInfo session in currentSessions)

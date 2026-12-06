@@ -14,9 +14,6 @@ static constexpr size_t   TITLE_LEN      = 200;
 static constexpr size_t   ARTIST_LEN     = 120;
 static constexpr size_t   IP_LEN         = 48;
 static constexpr size_t   COUNTRY_LEN    = 32;
-static constexpr size_t   PROFILE_LEN    = 64;
-static constexpr size_t   PROFILE_TAG_LEN = 8;
-
 // Обкладинка 80x80 RGB565: 12800 байт. Буфер живе в PSRAM і виділяється
 // один раз при старті, а не на кожен трек.
 static constexpr uint16_t ART_SIZE      = 80;
@@ -27,6 +24,9 @@ static constexpr size_t   TIME_LEN = 8;
 struct TelemetryView
 {
     bool  valid = false;
+    // Лічильник оновлень: UI відрізняє свіжий пакет tele від старого
+    // знімка, щоб не скидати локальний відлік годинника на застарілому часі.
+    uint32_t seq = 0;
     int   cpuTemp = 0;
     int   cpuLoad = 0;
     int   cpuClk = 0;
@@ -91,9 +91,6 @@ struct ProcessView
 struct AppSnapshot
 {
     bool           pcOnline = false;
-    char           profile[PROFILE_LEN + 1] = { 0 };
-    char           profileTag[PROFILE_TAG_LEN + 1] = { 0 };
-    bool           autoSwitch = true;
     TelemetryView  tele;
     NetworkView    net;
     AudioView      audio;
@@ -121,7 +118,6 @@ public:
     void setAudio(int volume, bool muted, bool micMuted);
     void setApps(const AppAudioView* apps, uint8_t count);
     void setMedia(const char* title, const char* artist, bool playing, int artId);
-    void setProfile(const char* profile, const char* tag, bool autoSwitch);
     void setProcesses(const ProcessView* procs, uint8_t count);
     void setLastError(const char* text);
     void clearLastError();

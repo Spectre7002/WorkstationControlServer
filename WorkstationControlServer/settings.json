@@ -1,7 +1,6 @@
 {
   "port": "",
   "baud": 921600,
-  "allowPowerCommands": false,
-  "autoSwitchGameProfile": true,
+  "allowPowerCommands": true,
   "closeToTray": true
 }

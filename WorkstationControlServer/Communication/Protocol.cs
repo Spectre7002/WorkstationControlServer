@@ -119,7 +119,7 @@ namespace WorkstationControlServer.Communication
             double downloadMBps,
             double uploadMBps)
         {
-            string app = appName == "Немає активних програм" ? string.Empty : CutUtf8(appName, 40);
+            string app = appName == NetworkMonitor.NoActiveApp ? string.Empty : CutUtf8(appName, 40);
             string address = ip == "-" ? string.Empty : CutUtf8(ip, 48);
             string countryName = country == "-" ? string.Empty : CutUtf8(country, 32);
 
@@ -208,52 +208,6 @@ namespace WorkstationControlServer.Communication
                 n = total,
                 d = data
             }, JsonOptions);
-        }
-
-        public static string Profile(string profile)
-        {
-            return Profile(profile, true);
-        }
-
-        // p — короткий токен (game | work | default) для логіки на платі,
-        // l — людський підпис для статусної строки, auto — дозвіл
-        // автоперемикання на ігровий вигляд.
-        public static string Profile(string profile, bool autoSwitch)
-        {
-            return JsonSerializer.Serialize(new
-            {
-                t = "prof",
-                p = ProfileToken(profile),
-                l = CutUtf8(profile, 64),
-                auto = autoSwitch ? 1 : 0
-            }, JsonOptions);
-        }
-
-        public static string ProfileToken(string? profile)
-        {
-            if (string.IsNullOrWhiteSpace(profile))
-            {
-                return "default";
-            }
-
-            // Назви профілів формуються в ActiveWindowTracker українською.
-            if (profile.IndexOf("Ігров", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return "game";
-            }
-
-            if (profile.IndexOf("Робоч", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                return "work";
-            }
-
-            string trimmed = profile.Trim().ToLowerInvariant();
-            if (trimmed == "game" || trimmed == "work" || trimmed == "default")
-            {
-                return trimmed;
-            }
-
-            return "default";
         }
 
         public static string Processes(List<ProcessInfo> processes)
@@ -494,12 +448,16 @@ namespace WorkstationControlServer.Communication
             }
 
             int length = text.Length;
-            while (length > 0 && Encoding.UTF8.GetByteCount(text.Substring(0, length)) > maxBytes)
+            // AsSpan замість Substring: підрахунок байтів без алокації
+            // проміжних рядків на кожній ітерації циклу.
+            while (length > 0 && Encoding.UTF8.GetByteCount(text.AsSpan(0, length)) > maxBytes)
             {
                 length--;
             }
 
-            if (length > 1 && char.IsLowSurrogate(text[length - 1]) && char.IsHighSurrogate(text[length - 2]))
+            // Якщо останній символ — високий сурогат (перша половина
+            // сурогатної пари), пара розірвана: відкидаємо її.
+            if (length > 0 && char.IsHighSurrogate(text[length - 1]))
             {
                 length--;
             }

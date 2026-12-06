@@ -12,10 +12,15 @@ namespace WorkstationControlServer.SystemActions
                 using (ManagementClass mclass = new ManagementClass("WmiMonitorBrightness"))
                 {
                     mclass.Scope = new ManagementScope(@"\\.\root\wmi");
-                    ManagementObjectCollection instances = mclass.GetInstances();
-                    foreach (ManagementObject instance in instances)
+                    using (ManagementObjectCollection instances = mclass.GetInstances())
                     {
-                        return Convert.ToInt32(instance.GetPropertyValue("CurrentBrightness"));
+                        foreach (ManagementObject instance in instances)
+                        {
+                            using (instance)
+                            {
+                                return Convert.ToInt32(instance.GetPropertyValue("CurrentBrightness"));
+                            }
+                        }
                     }
                 }
             }
@@ -36,11 +41,16 @@ namespace WorkstationControlServer.SystemActions
                 using (ManagementClass mclass = new ManagementClass("WmiMonitorBrightnessMethods"))
                 {
                     mclass.Scope = new ManagementScope(@"\\.\root\wmi");
-                    ManagementObjectCollection instances = mclass.GetInstances();
-                    foreach (ManagementObject instance in instances)
+                    using (ManagementObjectCollection instances = mclass.GetInstances())
                     {
-                        object[] args = new object[] { 1, targetBrightness };
-                        instance.InvokeMethod("WmiSetBrightness", args);
+                        foreach (ManagementObject instance in instances)
+                        {
+                            using (instance)
+                            {
+                                object[] args = new object[] { 1, targetBrightness };
+                                instance.InvokeMethod("WmiSetBrightness", args);
+                            }
+                        }
                     }
                 }
             }

@@ -16,7 +16,6 @@
 enum OutType : uint8_t
 {
     OUT_PAGE = 1,
-    OUT_VOLUME,
     OUT_MUTE,
     OUT_MIC_MUTE,
     OUT_APP_VOLUME,
@@ -55,7 +54,7 @@ public:
     // щоб відлуння з ПК не смикало повзунок під пальцем.
     // Вікно довше за цикл опитування ПК (1 с на MasterAudioChanged),
     // інакше запізнілий пакет відкине повзунок назад після відпускання.
-    static constexpr uint32_t ECHO_SUPPRESS_MS = 800;
+    static constexpr uint32_t ECHO_SUPPRESS_MS = 1200;
 
     void suppressEcho(uint32_t ms = ECHO_SUPPRESS_MS);
     bool echoSuppressed();
@@ -72,7 +71,7 @@ private:
     QueueHandle_t   _queue = nullptr;
     SemaphoreHandle_t _writeMtx = nullptr;
 
-    char     _line[LINE_MAX];
+    char     _line[MAX_LINE_BYTES];
     size_t   _lineLen = 0;
     bool     _overflow = false;
 
@@ -86,6 +85,23 @@ private:
     int      _pendingVolume = -1;
     uint32_t _lastVolumeSent = 0;
 
+    // Швидке перетягування ползунків забиває чергу, і критичні події
+    // (сторінка, mute) починають відкидатися. Тому гучність програм і
+    // яскравість не йдуть у чергу напряму, а коалесуються: зберігається
+    // лише останнє невідправлене значення кожного типу.
+    SemaphoreHandle_t _pendMtx = nullptr;
+
+    struct PendingAppVol
+    {
+        char     name[NAME_LEN + 1] = { 0 };
+        int      value = -1;
+        uint32_t lastSent = 0;
+    };
+
+    PendingAppVol _pendingAppVol[MAX_APPS];
+    int           _pendingBrightness = -1;
+    uint32_t      _lastBrightnessSent = 0;
+
     static void rxTaskThunk(void* arg);
     static void txTaskThunk(void* arg);
 
@@ -95,6 +111,7 @@ private:
     void handleLine(const char* line);
     void writeLine(const char* line);
     bool enqueue(const OutMsg& msg);
+    void flushCoalesced();
 };
 
 extern SerialLink g_link;

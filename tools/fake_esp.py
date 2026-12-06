@@ -6,7 +6,7 @@
 Виртуальная пара:   com0com, ПК подключается к COM5, скрипт — к COM6.
 
 Команды в консоли скрипта:
-  page <dashboard|audio|media|system|game|all|none>
+  page <dashboard|audio|media|system|all|none>
   vol <0-100> | mute <0|1> | micmute <0|1>
   app_vol <name> <0-100> | app_mute <name> <0|1>
   media <prev|next|toggle> | bright <0-100>
@@ -167,10 +167,6 @@ def handle_pc_line(line):
         handle_art_chunk(message)
     elif kind == "media":
         handle_media(message)
-    elif kind == "prof":
-        print("    PROF tag=%s auto=%s label=%s"
-              % (message.get("p"), message.get("auto"), message.get("l")),
-              flush=True)
 
 
 def serial_reader():

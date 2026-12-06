@@ -13,40 +13,44 @@ namespace WorkstationControlServer.ProcessManagement
 
     public class TaskManager
     {
-        private class ProcessRamComparer : IComparer<Process>
-        {
-            public int Compare(Process x, Process y)
-            {
-                long ramX = 0;
-                long ramY = 0;
-                try { ramX = x.WorkingSet64; } catch { }
-                try { ramY = y.WorkingSet64; } catch { }
-                return ramY.CompareTo(ramX); // Сортування за спаданням
-            }
-        }
-
         public List<ProcessInfo> GetTopProcesses(int count)
         {
             List<ProcessInfo> topProcesses = new List<ProcessInfo>();
             Process[] allProcs = Process.GetProcesses();
             try
             {
-                Array.Sort(allProcs, new ProcessRamComparer());
-
-                int added = 0;
+                // WorkingSet64 читаємо один раз на процес, а не на кожне
+                // порівняння сортувальника: останнє бомбардувало ОС
+                // запитами і брало зайві блокування.
                 for (int i = 0; i < allProcs.Length; i++)
                 {
                     Process p = allProcs[i];
-                    if (p.Id == 0 || p.ProcessName.ToLower() == "idle") continue;
+                    try
+                    {
+                        if (p.Id == 0 || string.Equals(p.ProcessName, "idle", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
 
-                    ProcessInfo info = new ProcessInfo();
-                    info.ProcessId = p.Id;
-                    info.Name = p.ProcessName;
-                    try { info.RamBytes = p.WorkingSet64; } catch { continue; }
+                        ProcessInfo info = new ProcessInfo();
+                        info.ProcessId = p.Id;
+                        info.Name = p.ProcessName;
+                        info.RamBytes = p.WorkingSet64;
 
-                    topProcesses.Add(info);
-                    added++;
-                    if (added >= count) break;
+                        topProcesses.Add(info);
+                    }
+                    catch
+                    {
+                        // Процес завершився між переліком і читанням — пропускаємо.
+                    }
+                }
+
+                // Сортуємо вже готовий список за полем RamBytes (за спаданням).
+                topProcesses.Sort((a, b) => b.RamBytes.CompareTo(a.RamBytes));
+
+                if (topProcesses.Count > count)
+                {
+                    topProcesses.RemoveRange(count, topProcesses.Count - count);
                 }
             }
             catch (Exception ex) { Console.WriteLine("Помилка TaskManager: " + ex.Message); }

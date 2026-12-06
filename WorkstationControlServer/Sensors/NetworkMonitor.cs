@@ -6,7 +6,9 @@ using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace WorkstationControlServer.Sensors
 {
@@ -14,6 +16,10 @@ namespace WorkstationControlServer.Sensors
 
     public class NetworkMonitor : IDisposable
     {
+        // Публічна константа, щоб ПК-форма, Protocol та сам монітор
+        // використовували один і той самий рядок "немає активності".
+        public const string NoActiveApp = "Немає активних програм";
+
         public event NetworkStatsUpdatedHandler NetworkStatsUpdated;
 
         private const int AF_INET = 2;
@@ -44,10 +50,30 @@ namespace WorkstationControlServer.Sensors
             "skype", "zoom", "teams", "ms-teams", "spotify", "steam", "epicgameslauncher", "battle.net"
         };
 
-        private readonly Dictionary<string, string> _countryCache = new Dictionary<string, string>();
+        private const int MaxCountryCache = 512;
 
-        private Thread _monitorThread;
-        private bool _isRunning;
+        // GeoIP: HTTPS-сервіс, кеш обмеженого розміру, асинхронний резолвінг
+        // у фоні (без блокування основного циклу моніторингу).
+        private readonly Dictionary<string, string> _countryCache = new Dictionary<string, string>();
+        private readonly Queue<string> _countryCacheOrder = new Queue<string>();
+        private readonly HashSet<string> _countryPending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _countrySync = new object();
+        private DateTime _geoIpBlockedUntil = DateTime.MinValue;
+
+        // Браузери не опитуємо через GeoIP: звичайний вебсерфінг швидко
+        // вичерпує rate-limit безкоштовних API за хвилину.
+        private static readonly HashSet<string> Browsers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "chrome", "firefox", "msedge", "brave"
+        };
+
+        private Thread? _monitorThread;
+        private volatile bool _running;
+        private readonly ManualResetEventSlim _stopEvent = new ManualResetEventSlim(false);
+
+        // Один екземпляр Ping на весь час життя монітора: створення нового
+        // об'єкта кожні 4 секунди тягне зайвий сокет і ресурси.
+        private readonly Ping _ping = new Ping();
 
         [DllImport("iphlpapi.dll")]
         private static extern uint GetExtendedTcpTable(
@@ -60,21 +86,40 @@ namespace WorkstationControlServer.Sensors
 
         public void Start()
         {
-            _isRunning = true;
+            // Ідемпотентно: ServerCore може викликати Start/Stop щосекунди,
+            // залежно від видимості вікна та активної вкладки.
+            if (_running)
+            {
+                return;
+            }
+
+            _running = true;
+            _stopEvent.Reset();
             _monitorThread = new Thread(new ThreadStart(MonitorLoop));
             _monitorThread.IsBackground = true;
+            _monitorThread.Name = "NetworkMonitor";
             _monitorThread.Start();
         }
 
         public void Stop()
         {
-            _isRunning = false;
+            _running = false;
+            // Миттєве пробудження потоку замість очікування повних 4 с.
+            _stopEvent.Set();
         }
 
         private void MonitorLoop()
         {
-            while (_isRunning)
+            while (_running)
             {
+                // Захист від дублювання потоків при швидкому Stop()/Start():
+                // старий потік, який ще не встиг вийти з циклу, бачить, що
+                // _monitorThread уже вказує на новий потік, і завершується.
+                if (!ReferenceEquals(_monitorThread, Thread.CurrentThread))
+                {
+                    return;
+                }
+
                 try
                 {
                     CheckConnections();
@@ -84,7 +129,15 @@ namespace WorkstationControlServer.Sensors
                     Console.WriteLine("Помилка мережевого монітора: " + ex.Message);
                 }
 
-                Thread.Sleep(4000);
+                // ManualResetEventSlim.Wait замість Thread.Sleep: Stop()
+                // перериває очікування негайно.
+                try
+                {
+                    _stopEvent.Wait(4000);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
 
@@ -100,7 +153,7 @@ namespace WorkstationControlServer.Sensors
             {
                 if (NetworkStatsUpdated != null)
                 {
-                    NetworkStatsUpdated("Немає активних програм", "-", -1, "-");
+                    NetworkStatsUpdated(NoActiveApp, "-", -1, "-");
                 }
                 return;
             }
@@ -114,6 +167,13 @@ namespace WorkstationControlServer.Sensors
                     best = candidate;
                     break;
                 }
+            }
+
+            // GeoIP запитуємо лише для ігор/програм, але не для браузерів,
+            // і лише асинхронно: основний цикл не блокується на HTTP.
+            if (!Browsers.Contains(best.Name))
+            {
+                ScheduleCountryResolve(best.Ip);
             }
 
             if (NetworkStatsUpdated != null)
@@ -296,47 +356,166 @@ namespace WorkstationControlServer.Sensors
         {
             try
             {
-                using (Ping pingSender = new Ping())
+                PingReply reply = _ping.Send(ipAddress, 1000);
+                if (reply.Status == IPStatus.Success)
                 {
-                    PingReply reply = pingSender.Send(ipAddress, 1000);
-                    if (reply.Status == IPStatus.Success)
-                    {
-                        return (int)reply.RoundtripTime;
-                    }
+                    return (int)reply.RoundtripTime;
                 }
             }
             catch { }
             return -1;
         }
 
+        // Країна береться лише з кеша: сам резолвінг іде у фоні, тож
+        // основний цикл моніторингу не чекає на мережу.
         private string GetCountry(string ipAddress)
         {
-            if (_countryCache.ContainsKey(ipAddress))
+            lock (_countrySync)
             {
-                return _countryCache[ipAddress];
-            }
-
-            try
-            {
-                // shortcut: безкоштовний ip-api.com працює лише по HTTP і має ліміт 45 запитів/хв;
-                // відповіді кешуються на IP, тож при потребі замінити на платний HTTPS-план
-                string country = Http.GetStringAsync("http://ip-api.com/line/" + ipAddress + "?fields=country")
-                    .GetAwaiter().GetResult().Trim();
-
-                if (!string.IsNullOrEmpty(country) && country != "fail")
+                if (_countryCache.TryGetValue(ipAddress, out string? cached))
                 {
-                    _countryCache.Add(ipAddress, country);
-                    return country;
+                    return cached;
                 }
             }
-            catch { }
 
             return "Unknown";
+        }
+
+        private void ScheduleCountryResolve(string ipAddress)
+        {
+            lock (_countrySync)
+            {
+                if (_countryCache.ContainsKey(ipAddress) || _countryPending.Contains(ipAddress))
+                {
+                    return;
+                }
+
+                // Після HTTP 429 деякий час не смикаємо сервіс.
+                if (DateTime.UtcNow < _geoIpBlockedUntil)
+                {
+                    return;
+                }
+
+                _countryPending.Add(ipAddress);
+            }
+
+            _ = Task.Run(() => ResolveCountryAsync(ipAddress));
+        }
+
+        private async Task ResolveCountryAsync(string ipAddress)
+        {
+            try
+            {
+                using CancellationTokenSource cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                using HttpResponseMessage response = await Http
+                    .GetAsync("https://ipwho.is/" + ipAddress + "?fields=country", cts.Token)
+                    .ConfigureAwait(false);
+
+                if ((int)response.StatusCode == 429)
+                {
+                    // Rate-limit: пауза для всіх майбутніх GeoIP-запитів.
+                    lock (_countrySync)
+                    {
+                        _geoIpBlockedUntil = DateTime.UtcNow + TimeSpan.FromMinutes(1);
+                    }
+
+                    return;
+                }
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return;
+                }
+
+                string body = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+                string country = ParseCountry(body);
+                if (country.Length > 0)
+                {
+                    StoreCountry(ipAddress, country);
+                }
+            }
+            catch
+            {
+                // Мережа могла зникнути: наступний цикл спробує знову.
+            }
+            finally
+            {
+                lock (_countrySync)
+                {
+                    _countryPending.Remove(ipAddress);
+                }
+            }
+        }
+
+        private static string ParseCountry(string body)
+        {
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(body);
+                JsonElement root = document.RootElement;
+
+                if (root.TryGetProperty("success", out JsonElement success) &&
+                    success.ValueKind == JsonValueKind.False)
+                {
+                    return string.Empty;
+                }
+
+                if (root.TryGetProperty("country", out JsonElement country) &&
+                    country.ValueKind == JsonValueKind.String)
+                {
+                    return country.GetString() ?? string.Empty;
+                }
+            }
+            catch
+            {
+                // Некоректна відповідь сервісу.
+            }
+
+            return string.Empty;
+        }
+
+        private void StoreCountry(string ipAddress, string country)
+        {
+            lock (_countrySync)
+            {
+                if (_countryCache.ContainsKey(ipAddress))
+                {
+                    return;
+                }
+
+                // Кеш обмежений: найстаріший запис витісняється.
+                if (_countryCache.Count >= MaxCountryCache && _countryCacheOrder.Count > 0)
+                {
+                    string oldest = _countryCacheOrder.Dequeue();
+                    _countryCache.Remove(oldest);
+                }
+
+                _countryCache[ipAddress] = country;
+                _countryCacheOrder.Enqueue(ipAddress);
+            }
         }
 
         public void Dispose()
         {
             Stop();
+
+            try
+            {
+                _monitorThread?.Join(2000);
+            }
+            catch (ThreadStateException)
+            {
+            }
+
+            try
+            {
+                _ping.Dispose();
+            }
+            catch
+            {
+            }
+
+            _stopEvent.Dispose();
         }
     }
 }

@@ -17,6 +17,8 @@ namespace WorkstationControlServer.Sensors
         private int _gpuTempPriority;
         private int _cpuPowerPriority;
         private int _gpuPowerPriority;
+        private int _gpuLoadPriority;
+        private int _gpuClockPriority;
 
         public TelemetryService()
         {
@@ -46,20 +48,25 @@ namespace WorkstationControlServer.Sensors
                 {
                     foreach (ManagementObject obj in searcher.Get())
                     {
-                        if (obj["Capacity"] != null)
+                        // Кожен ManagementObject тримає COM-обгортку: без
+                        // using колекція накопичує незакриті об'єкти.
+                        using (obj)
                         {
-                            totalBytes += Convert.ToInt64(obj["Capacity"]);
-                        }
-
-                        if (_ramSpeedMts == 0)
-                        {
-                            if (obj["ConfiguredClockSpeed"] != null)
+                            if (obj["Capacity"] != null)
                             {
-                                _ramSpeedMts = Convert.ToInt32(obj["ConfiguredClockSpeed"]);
+                                totalBytes += Convert.ToInt64(obj["Capacity"]);
                             }
-                            else if (obj["Speed"] != null)
+
+                            if (_ramSpeedMts == 0)
                             {
-                                _ramSpeedMts = Convert.ToInt32(obj["Speed"]);
+                                if (obj["ConfiguredClockSpeed"] != null)
+                                {
+                                    _ramSpeedMts = Convert.ToInt32(obj["ConfiguredClockSpeed"]);
+                                }
+                                else if (obj["Speed"] != null)
+                                {
+                                    _ramSpeedMts = Convert.ToInt32(obj["Speed"]);
+                                }
                             }
                         }
                     }
@@ -111,6 +118,8 @@ namespace WorkstationControlServer.Sensors
             _gpuTempPriority = 0;
             _cpuPowerPriority = 0;
             _gpuPowerPriority = 0;
+            _gpuLoadPriority = 0;
+            _gpuClockPriority = 0;
 
             // -1 = датчика немає; конкретне значення з'явиться, якщо
             // LibreHardwareMonitor віддасть потужність.
@@ -252,7 +261,19 @@ namespace WorkstationControlServer.Sensors
                     {
                         if (sensor.Name.Contains("Core") || sensor.Name.Contains("GPU") || sensor.Name.Contains("D3D"))
                         {
-                            if (val > data.GpuLoad) data.GpuLoad = val;
+                            // Пріоритет дискретної карти над інтегрованою: інакше
+                            // на системі з iGPU + dGPU береться навантаження
+                            // вбудованої графіки.
+                            int priority = isDiscreteGpu ? 2 : 1;
+                            if (priority > _gpuLoadPriority)
+                            {
+                                data.GpuLoad = val;
+                                _gpuLoadPriority = priority;
+                            }
+                            else if (priority == _gpuLoadPriority && val > data.GpuLoad)
+                            {
+                                data.GpuLoad = val;
+                            }
                         }
                     }
                     else if (isMemory && sensor.Name == "Memory")
@@ -268,7 +289,18 @@ namespace WorkstationControlServer.Sensors
                     }
                     else if (isGpu && (sensor.Name.Contains("GPU Core") || sensor.Name.Contains("Core")))
                     {
-                        if (data.GpuClock == 0) data.GpuClock = val;
+                        // Так само, як для навантаження: частота дискретної
+                        // карти має приоритет над вбудованою графікою.
+                        int priority = isDiscreteGpu ? 2 : 1;
+                        if (priority > _gpuClockPriority)
+                        {
+                            data.GpuClock = val;
+                            _gpuClockPriority = priority;
+                        }
+                        else if (priority == _gpuClockPriority && data.GpuClock == 0)
+                        {
+                            data.GpuClock = val;
+                        }
                     }
                 }
                 else if (sensor.SensorType == SensorType.Power)

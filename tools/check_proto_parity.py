@@ -100,7 +100,8 @@ FIRMWARE_LINES = [
     '{"c":"app_vol","n":"\u0431\u0440\u0430\u0443\u0437\u0435\u0440","v":33}',
 ]
 
-VALID_PAGES = {"dashboard", "audio", "media", "system", "game", "all", "none"}
+# Той самий набір, що ServerCore.ValidPages у Protocol.cs: "game" мертва.
+VALID_PAGES = {"dashboard", "audio", "media", "system", "all", "none"}
 
 
 def check(line):

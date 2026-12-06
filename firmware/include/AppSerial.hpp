@@ -29,6 +29,12 @@ inline SemaphoreHandle_t& logMutex()
 inline void testPortsBegin()
 {
     Serial.begin(115200);
+
+    // Збільшені апаратні буфери UART0: на 921600 бод під час парсингу JSON
+    // і прийому чанків обкладинок дефолтного буфера не вистачає.
+    Serial0.setRxBufferSize(4096);
+    Serial0.setTxBufferSize(1024);
+
     Serial0.begin(PROTO_BAUD, SERIAL_8N1, PIN_UART0_RX, PIN_UART0_TX);
     delay(20);
 }

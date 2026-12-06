@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO.Ports;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -36,7 +37,17 @@ namespace WorkstationControlServer.Communication
         private readonly BlockingCollection<string> _lowQueue =
             new BlockingCollection<string>(new ConcurrentQueue<string>(), 2048);
         private readonly List<byte> _receiveBuffer = new List<byte>(MaxLineBytes);
+        // Один виділений буфер читання замість new byte[available] на кожному
+        // читанні: менше навантаження на GC під час обкладинок.
+        private readonly byte[] _rxBuffer = new byte[MaxLineBytes];
+        // Багаторазовий буфер запису: рядки кодуються прямо в нього замість
+        // new byte[] на кожне повідомлення (див. SendBatch).
+        private readonly byte[] _txBuffer = new byte[MaxLineBytes + 2];
         private readonly ManualResetEventSlim _stopEvent = new ManualResetEventSlim(false);
+
+        // Пакетний дренаж черги: до 16 повідомлень за такт, пріоритет
+        // High -> Normal -> Low. Передача обкладинок прискорюється у рази.
+        private const int SendBatchSize = 16;
 
         private volatile Thread? _worker;
         private SerialPort? _port;
@@ -114,6 +125,8 @@ namespace WorkstationControlServer.Communication
             }
             catch (InvalidOperationException)
             {
+                // ObjectDisposedException є підкласом InvalidOperationException:
+                // цей catch покриває і закриття черги під час виходу з програми.
                 return false;
             }
         }
@@ -198,7 +211,7 @@ namespace WorkstationControlServer.Communication
                     }
 
                     ReadAvailable();
-                    SendOne();
+                    SendBatch();
                     Thread.Sleep(5);
                 }
                 catch (Exception ex)
@@ -300,11 +313,10 @@ namespace WorkstationControlServer.Communication
                 available = MaxLineBytes;
             }
 
-            byte[] buffer = new byte[available];
-            int read = port.Read(buffer, 0, buffer.Length);
+            int read = port.Read(_rxBuffer, 0, available);
             for (int i = 0; i < read; i++)
             {
-                ProcessByte(buffer[i]);
+                ProcessByte(_rxBuffer[i]);
             }
         }
 
@@ -324,7 +336,9 @@ namespace WorkstationControlServer.Communication
                     return;
                 }
 
-                string line = Encoding.UTF8.GetString(_receiveBuffer.ToArray()).TrimEnd('\r');
+                // CollectionsMarshal.AsSpan: декодування без проміжного
+                // byte[]-копіювання вмісту списку.
+                string line = Encoding.UTF8.GetString(CollectionsMarshal.AsSpan(_receiveBuffer)).TrimEnd('\r');
                 _receiveBuffer.Clear();
 
                 if (line.Length > 0)
@@ -350,7 +364,7 @@ namespace WorkstationControlServer.Communication
             _receiveBuffer.Add(value);
         }
 
-        private void SendOne()
+        private void SendBatch()
         {
             SerialPort? port = _port;
             if (port == null)
@@ -358,21 +372,37 @@ namespace WorkstationControlServer.Communication
                 return;
             }
 
-            string? line;
-            if (!_highQueue.TryTake(out line))
+            // Пакетний дренаж черги зі збереженням пріоритету: за один
+            // такт відправляємо до SendBatchSize повідомлень, а не одне.
+            for (int sent = 0; sent < SendBatchSize; sent++)
             {
-                if (!_normalQueue.TryTake(out line))
+                string? line;
+                if (!_highQueue.TryTake(out line))
                 {
-                    if (!_lowQueue.TryTake(out line))
+                    if (!_normalQueue.TryTake(out line))
                     {
-                        return;
+                        if (!_lowQueue.TryTake(out line))
+                        {
+                            return;
+                        }
                     }
                 }
-            }
 
-            byte[] bytes = Encoding.UTF8.GetBytes(line + "\n");
-            port.Write(bytes, 0, bytes.Length);
-            RaiseLineSent(line);
+                // Кодуємо рядок разом із '\n' прямо в багаторазовий буфер:
+                // без конкатенації line + "\n" і без byte[] на кожен рядок.
+                byte[] target = _txBuffer;
+                int needed = Encoding.UTF8.GetByteCount(line);
+                if (needed > _txBuffer.Length - 1)
+                {
+                    // Рідкісний випадок: рядок довший за буфер — разова алокація.
+                    target = new byte[needed + 1];
+                }
+
+                int byteCount = Encoding.UTF8.GetBytes(line.AsSpan(), target);
+                target[byteCount] = (byte)'\n';
+                port.Write(target, 0, byteCount + 1);
+                RaiseLineSent(line);
+            }
         }
 
         private void ClosePort()

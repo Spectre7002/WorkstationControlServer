@@ -29,7 +29,6 @@ namespace WorkstationControlServer.Tests
         [InlineData("audio")]
         [InlineData("media")]
         [InlineData("system")]
-        [InlineData("game")]
         [InlineData("all")]
         [InlineData("none")]
         public void ParsesEveryValidPage(string page)
@@ -354,11 +353,10 @@ namespace WorkstationControlServer.Tests
         }
 
         [Fact]
-        public void HelloAndPingAndProfileAreValid()
+        public void HelloAndPingAreValid()
         {
             AssertValidLine(Protocol.Hello());
             AssertValidLine(Protocol.Ping());
-            AssertValidLine(Protocol.Profile("game"));
             Assert.Contains("\"proto\":1", Protocol.Hello());
         }
 

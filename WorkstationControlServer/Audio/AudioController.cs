@@ -175,7 +175,9 @@ namespace WorkstationControlServer.Audio
 
             public int OnDefaultDeviceChanged(int flow, int role, string pwstrDefaultDeviceId)
             {
-                _parent._devicesChanged = true;
+                // COM-потік лише виставляє прапорець атомарно: об'єкти
+                // перестворюються на потоці, який викликав EnsureDevices.
+                Interlocked.Exchange(ref _parent._devicesChanged, 1);
                 return 0;
             }
 
@@ -184,7 +186,13 @@ namespace WorkstationControlServer.Audio
 
         private IMMDeviceEnumerator _enumerator;
         private AudioDeviceCallback _enumeratorCallback;
-        private volatile bool _devicesChanged = true;
+
+        // int + Interlocked замість bool: прапорець пишеться з COM-потоку
+        // та читається/скидається на UI-потоці.
+        private int _devicesChanged = 1;
+
+        // Кеш pid -> ім'я процесу, спільний для всіх проходів ForEachSession.
+        private readonly Dictionary<uint, string> _pidNames = new Dictionary<uint, string>();
 
         private IMMDevice _renderDevice;
         private IAudioEndpointVolume _renderVolumeObject;
@@ -219,12 +227,13 @@ namespace WorkstationControlServer.Audio
                 }
             }
 
-            if (!_devicesChanged)
+            // Атомарне читання зі скиданням: якщо пристрій не змінювався,
+            // виходимо, не чіпаючи COM-об'єкти.
+            if (Interlocked.Exchange(ref _devicesChanged, 0) == 0)
             {
                 return;
             }
 
-            _devicesChanged = false;
             ReleaseRenderObjects();
             ReleaseCaptureObjects();
 
@@ -552,6 +561,11 @@ namespace WorkstationControlServer.Audio
                 return;
             }
 
+            // Кеш pid -> ім'я процесу живе між проходами: повзунок гучності
+            // робить прохід на кожен тік, а браузери тримають десятки сесій
+            // одного PID. Застарілі PID прибираємо після проходу.
+            HashSet<uint> seenPids = new HashSet<uint>();
+
             IAudioSessionEnumerator sessionEnumerator = null;
             try
             {
@@ -588,8 +602,9 @@ namespace WorkstationControlServer.Audio
                             continue;
                         }
 
-                        string processName = GetProcessName((int)pid);
-                        if (processName == null)
+                        seenPids.Add(pid);
+
+                        if (!TryGetCachedProcessName(pid, out string processName))
                         {
                             continue;
                         }
@@ -616,7 +631,60 @@ namespace WorkstationControlServer.Audio
             }
             finally
             {
+                PruneProcessNameCache(seenPids);
                 ReleaseCom(sessionEnumerator);
+            }
+        }
+
+        // Ім'я процесу беремо з кеша; відсутній PID резолвимо один раз.
+        // false означає, що процес уже завершився (ім'я невідоме).
+        private bool TryGetCachedProcessName(uint pid, out string processName)
+        {
+            lock (_pidNames)
+            {
+                if (_pidNames.TryGetValue(pid, out processName))
+                {
+                    return processName != null;
+                }
+            }
+
+            processName = GetProcessName((int)pid);
+
+            lock (_pidNames)
+            {
+                _pidNames[pid] = processName;
+            }
+
+            return processName != null;
+        }
+
+        // Прибирає PID, яких не було в останньому проході: інакше кеш
+        // накопичує імена завершених процесів і не звільняється ніколи.
+        private void PruneProcessNameCache(HashSet<uint> seenPids)
+        {
+            lock (_pidNames)
+            {
+                List<uint> stale = null;
+                foreach (uint pid in _pidNames.Keys)
+                {
+                    if (!seenPids.Contains(pid))
+                    {
+                        if (stale == null)
+                        {
+                            stale = new List<uint>();
+                        }
+
+                        stale.Add(pid);
+                    }
+                }
+
+                if (stale != null)
+                {
+                    foreach (uint pid in stale)
+                    {
+                        _pidNames.Remove(pid);
+                    }
+                }
             }
         }
 

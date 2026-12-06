@@ -8,37 +8,6 @@ namespace WorkstationControlServer.Tests
 {
     public class AlbumArtTests
     {
-        [Theory]
-        [InlineData("Ігровий (Пінг, GPU, FPS)", "game")]
-        [InlineData("Робочий (Медіа, ОЗП, CPU)", "work")]
-        [InlineData("Стандартний (Головне меню)", "default")]
-        [InlineData("game", "game")]
-        [InlineData("WORK", "work")]
-        [InlineData("", "default")]
-        [InlineData(null, "default")]
-        public void ProfileTokenMapsLabelsToShortTags(string? profile, string expected)
-        {
-            Assert.Equal(expected, Protocol.ProfileToken(profile));
-        }
-
-        [Fact]
-        public void ProfileCarriesTokenLabelAndAutoFlag()
-        {
-            string line = Protocol.Profile("Ігровий (Пінг, GPU, FPS)", true);
-            Assert.True(Encoding.UTF8.GetByteCount(line) <= Protocol.MaxLineBytes);
-
-            using JsonDocument document = JsonDocument.Parse(line);
-            JsonElement root = document.RootElement;
-
-            Assert.Equal("prof", root.GetProperty("t").GetString());
-            Assert.Equal("game", root.GetProperty("p").GetString());
-            Assert.Contains("Ігров", root.GetProperty("l").GetString());
-            Assert.Equal(1, root.GetProperty("auto").GetInt32());
-
-            using JsonDocument disabled = JsonDocument.Parse(Protocol.Profile("Ігровий", false));
-            Assert.Equal(0, disabled.RootElement.GetProperty("auto").GetInt32());
-        }
-
         [Fact]
         public void ArtBeginDescribesDimensions()
         {

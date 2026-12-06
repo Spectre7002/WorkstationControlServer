@@ -103,7 +103,7 @@ SerialLink g_link;
 
 static constexpr uint32_t VOLUME_MIN_INTERVAL_MS = 50;
 static constexpr uint32_t TX_TICK_MS = 5;
-static constexpr int      QUEUE_LEN = 16;
+static constexpr int      QUEUE_LEN = 32;
 static constexpr int      PROTO_VERSION = 1;
 
 void SerialLink::begin(AppState* state)
@@ -112,6 +112,7 @@ void SerialLink::begin(AppState* state)
     _queue = xQueueCreate(QUEUE_LEN, sizeof(OutMsg));
     _writeMtx = xSemaphoreCreateMutex();
     _volMtx = xSemaphoreCreateMutex();
+    _pendMtx = xSemaphoreCreateMutex();
 
     xTaskCreatePinnedToCore(rxTaskThunk, "proto_rx", 6144, this, 6, nullptr, 0);
     xTaskCreatePinnedToCore(txTaskThunk, "proto_tx", 4096, this, 5, nullptr, 1);
@@ -377,22 +378,6 @@ void SerialLink::handleLine(const char* line)
         return;
     }
 
-    if (strcmp(type, "prof") == 0)
-    {
-        // p - короткий токен (game/work/default), l - підпис для
-        // статусної строки. Стара прошивка отримувала лише p з повною
-        // назвою, тому підписом може бути і p.
-        const char* tag = doc["p"] | "default";
-        const char* label = doc["l"] | tag;
-        bool autoSwitch = (doc["auto"] | 1) != 0;
-
-        if (_state != nullptr)
-        {
-            _state->setProfile(label, tag, autoSwitch);
-        }
-        return;
-    }
-
     if (strcmp(type, "art_begin") == 0)
     {
         int id = doc["id"] | 0;
@@ -617,7 +602,78 @@ void SerialLink::txLoop()
                 vTaskDelay(pdMS_TO_TICKS(VOLUME_MIN_INTERVAL_MS / 2));
             }
         }
+
+        // Черга порожня: відправляємо коалесовані гучність програм і
+        // яскравість. Кожне значення не частіше 50 мс, тому черга не
+        // забивається швидкими свайпами ползунків.
+        flushCoalesced();
     }
+}
+
+void SerialLink::flushCoalesced()
+{
+    if (_pendMtx == nullptr || _queue == nullptr)
+    {
+        return;
+    }
+
+    uint32_t now = millis();
+
+    // Увесь доступ до _pendingAppVol і _pendingBrightness — під одним
+    // м'ютексом. Інакше sendAppVolume()/sendBrightness() (UI-ядро) могли
+    // писати ті самі поля, поки ця функція їх читала й скидала.
+    xSemaphoreTake(_pendMtx, portMAX_DELAY);
+
+    // Гучність програм: одна черга на кожну програму, зберігається
+    // останнє невідправлене значення.
+    if (uxQueueSpacesAvailable(_queue) > 0)
+    {
+        for (int i = 0; i < MAX_APPS; ++i)
+        {
+            if (_pendingAppVol[i].value < 0)
+            {
+                continue;
+            }
+
+            if (now - _pendingAppVol[i].lastSent < VOLUME_MIN_INTERVAL_MS)
+            {
+                continue;
+            }
+
+            OutMsg msg;
+            msg.type = OUT_APP_VOLUME;
+            msg.value = _pendingAppVol[i].value;
+            copyUtf8(msg.name, sizeof(msg.name), _pendingAppVol[i].name);
+
+            if (xQueueSend(_queue, &msg, 0) == pdTRUE)
+            {
+                _pendingAppVol[i].value = -1;
+                _pendingAppVol[i].lastSent = now;
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+
+    // Яскравість: лише останнє значення.
+    if (_pendingBrightness >= 0 &&
+        now - _lastBrightnessSent >= VOLUME_MIN_INTERVAL_MS &&
+        uxQueueSpacesAvailable(_queue) > 0)
+    {
+        OutMsg msg;
+        msg.type = OUT_BRIGHTNESS;
+        msg.value = _pendingBrightness;
+
+        if (xQueueSend(_queue, &msg, 0) == pdTRUE)
+        {
+            _pendingBrightness = -1;
+            _lastBrightnessSent = now;
+        }
+    }
+
+    xSemaphoreGive(_pendMtx);
 }
 
 bool SerialLink::sendPage(const char* page)
@@ -680,11 +736,63 @@ bool SerialLink::sendAppVolume(const char* name, int volume)
         return false;
     }
 
-    OutMsg msg;
-    msg.type = OUT_APP_VOLUME;
-    msg.value = volume;
-    copyUtf8(msg.name, sizeof(msg.name), name);
-    return enqueue(msg);
+    if (volume < 0)
+    {
+        volume = 0;
+    }
+    if (volume > 100)
+    {
+        volume = 100;
+    }
+
+    if (_pendMtx == nullptr)
+    {
+        return false;
+    }
+
+    xSemaphoreTake(_pendMtx, portMAX_DELAY);
+
+    // Коалесценція: перезаписуємо останнє невідправлене значення для цієї
+    // програми, щоб швидкі свайпи не забивали чергу.
+    int slot = -1;
+    int empty = -1;
+    for (int i = 0; i < MAX_APPS; ++i)
+    {
+        if (strcmp(_pendingAppVol[i].name, name) == 0)
+        {
+            slot = i;
+            break;
+        }
+        if (empty < 0 && _pendingAppVol[i].value < 0)
+        {
+            empty = i;
+        }
+    }
+
+    if (slot < 0)
+    {
+        slot = empty;
+    }
+
+    if (slot >= 0)
+    {
+        copyUtf8(_pendingAppVol[slot].name, sizeof(_pendingAppVol[slot].name), name);
+        _pendingAppVol[slot].value = volume;
+    }
+    else
+    {
+        // Усі слоти зайняті: відправляємо найстаріший напряму.
+        xSemaphoreGive(_pendMtx);
+
+        OutMsg msg;
+        msg.type = OUT_APP_VOLUME;
+        msg.value = volume;
+        copyUtf8(msg.name, sizeof(msg.name), name);
+        return enqueue(msg);
+    }
+
+    xSemaphoreGive(_pendMtx);
+    return true;
 }
 
 bool SerialLink::sendAppMute(const char* name, bool muted)
@@ -716,10 +824,24 @@ bool SerialLink::sendMedia(const char* action)
 
 bool SerialLink::sendBrightness(int value)
 {
-    OutMsg msg;
-    msg.type = OUT_BRIGHTNESS;
-    msg.value = value;
-    return enqueue(msg);
+    if (value < 0)
+    {
+        value = 0;
+    }
+    if (value > 100)
+    {
+        value = 100;
+    }
+
+    if (_pendMtx == nullptr)
+    {
+        return false;
+    }
+
+    xSemaphoreTake(_pendMtx, portMAX_DELAY);
+    _pendingBrightness = value;
+    xSemaphoreGive(_pendMtx);
+    return true;
 }
 
 bool SerialLink::sendSystem(const char* action)

@@ -17,6 +17,9 @@ namespace WorkstationControlServer.Core
         private static readonly object Sync = new object();
         private static string _directory = string.Empty;
         private static string _file = string.Empty;
+        // Дата, зашита в ім'я поточного файлу: якщо під час роботи
+        // настала нова доба, шлях оновлюється (server-YYYYMMDD.log).
+        private static string _fileDate = string.Empty;
         private static bool _initialized;
 
         public static string DirectoryPath
@@ -72,15 +75,35 @@ namespace WorkstationControlServer.Core
                 }
 
                 _directory = directory;
+                _fileDate = TodayStamp();
                 _file = BuildFileName(directory);
                 _initialized = true;
             }
         }
 
+        private static string TodayStamp()
+        {
+            return DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        }
+
         private static string BuildFileName(string directory)
         {
-            string name = "server-" + DateTime.Now.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".log";
+            string name = "server-" + TodayStamp() + ".log";
             return Path.Combine(directory, name);
+        }
+
+        // Після опівночі путь до файлу оновлюється: без цього весь
+        // наступний день писався б у лог попередньої дати.
+        private static void RotateForNewDay()
+        {
+            string today = TodayStamp();
+            if (today == _fileDate)
+            {
+                return;
+            }
+
+            _fileDate = today;
+            _file = BuildFileName(_directory);
         }
 
         private static string RotatedFileName(string file, int index)
@@ -144,6 +167,7 @@ namespace WorkstationControlServer.Core
 
             lock (Sync)
             {
+                RotateForNewDay();
                 RotateIfNeeded();
 
                 try

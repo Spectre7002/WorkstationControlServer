@@ -23,7 +23,6 @@ namespace WorkstationControlServer.Core
     public delegate void MicChangedHandler(bool isMuted);
     public delegate void AppAudioChangedHandler(List<AudioSessionInfo> sessions);
     public delegate void TrackChangedHandler(TrackState track);
-    public delegate void ProfileChangedHandler(string windowTitle, string processName, string profile);
     public delegate void ProcessesUpdatedHandler(List<ProcessInfo> processes);
 
     // Єдине ядро для форми та ESP: фонове опитування, події стану і команди.
@@ -37,12 +36,11 @@ namespace WorkstationControlServer.Core
         public event MicChangedHandler? MicChanged;
         public event AppAudioChangedHandler? AppAudioChanged;
         public event TrackChangedHandler? TrackChanged;
-        public event ProfileChangedHandler? ProfileChanged;
         public event ProcessesUpdatedHandler? ProcessesUpdated;
 
         private static readonly HashSet<string> ValidPages = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "dashboard", "audio", "media", "system", "game", "all", "none"
+            "dashboard", "audio", "media", "system", "all", "none"
         };
 
         private readonly Settings _settings;
@@ -50,22 +48,20 @@ namespace WorkstationControlServer.Core
         private readonly AudioController _audio;
         private readonly NetworkMonitor _network;
         private readonly TrafficMonitor _traffic;
-        private readonly ActiveWindowTracker _windowTracker;
         private readonly TaskManager _taskManager;
         private readonly MediaController _media;
         private readonly SystemController _sysController;
         private readonly BrightnessController _brightnessController;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
-        // На вкладці «Система» список процесів оновлюється раз на 2 с:
-        // рідше, ніж опитування, але достатньо для екрана ESP.
-        private static readonly TimeSpan ProcessPollInterval = TimeSpan.FromSeconds(2);
-
         private GsmTcTrackMonitor? _trackMonitor;
+        // Останній відомий стан треку: потрібен, щоб віддати UI актуальний
+        // кеш без нового запиту до медіасесії після розгортання з трею.
+        private TrackState _lastTrack = new TrackState(string.Empty, string.Empty, null, false);
         private SynchronizationContext? _uiContext;
         private Task? _pollTask;
         private volatile string _activePage = "none";
-        private DateTime _lastProcessesPoll = DateTime.MinValue;
+        private volatile bool _uiHidden;
         private int _audioPollPending;
         private bool _started;
         private bool _disposed;
@@ -78,7 +74,6 @@ namespace WorkstationControlServer.Core
             _audio = new AudioController();
             _network = new NetworkMonitor();
             _traffic = new TrafficMonitor();
-            _windowTracker = new ActiveWindowTracker();
             _taskManager = new TaskManager();
             _media = new MediaController();
             _sysController = new SystemController();
@@ -97,6 +92,14 @@ namespace WorkstationControlServer.Core
         public string ActivePage
         {
             get { return _activePage; }
+        }
+
+        // Стан видимості головного вікна ПК: коли вікно в треї, а на платі
+        // відкрита вкладка без телеметрії, Traffic і Network не опитуються.
+        public bool UiHidden
+        {
+            get { return _uiHidden; }
+            set { _uiHidden = value; }
         }
 
         public static bool IsValidPage(string page)
@@ -143,7 +146,7 @@ namespace WorkstationControlServer.Core
 
         private static bool IsTelemetryPage(string page)
         {
-            return page == "all" || page == "dashboard" || page == "game";
+            return page == "all" || page == "dashboard";
         }
 
         private static bool IsAudioPage(string page)
@@ -178,36 +181,59 @@ namespace WorkstationControlServer.Core
         private void PollOnce()
         {
             string page = _activePage;
+            bool telemetry = IsTelemetryPage(page);
 
-            if (IsTelemetryPage(page))
+            // Traffic і Network опитуються лише тоді, коли потрібні:
+            // відкрита вкладка телеметрії на платі АБО видиме вікно ПК.
+            bool needNetwork = telemetry || !_uiHidden;
+
+            if (telemetry)
             {
                 TelemetryUpdated?.Invoke(_telemetry.GetCurrentTelemetry());
             }
 
-            _traffic.UpdateStats(out double downloadMBps, out double uploadMBps);
-            TrafficUpdated?.Invoke(downloadMBps, uploadMBps);
-
-            string windowTitle = _windowTracker.GetActiveWindowTitle();
-            string processName = _windowTracker.GetActiveWindowProcessName();
-            string profile = _windowTracker.DetermineProfile(processName);
-            ProfileChanged?.Invoke(windowTitle, processName, profile);
-
-            // Топ-5 процесів перебирає всі процеси системи, тому фоновий
-            // опис звузився до єдиного випадку, коли список справді
-            // потрібен, — вкладка «Система» на ESP. Для форми список
-            // оновлюється вручну (RefreshProcesses). У треї зі сторінкою
-            // all/dashboard перебір не виконується взагалі.
-            if (page == "system" &&
-                (DateTime.UtcNow - _lastProcessesPoll) >= ProcessPollInterval)
+            if (needNetwork)
             {
-                _lastProcessesPoll = DateTime.UtcNow;
-                ProcessesUpdated?.Invoke(_taskManager.GetTopProcesses(5));
+                _traffic.UpdateStats(out double downloadMBps, out double uploadMBps);
+                TrafficUpdated?.Invoke(downloadMBps, uploadMBps);
+                _network.Start();
+            }
+            else
+            {
+                _network.Stop();
             }
 
+            // Топ-5 процесів більше не перебирається у фоні: екран
+            // SCR_SYSTEM список процесів не показує, а перебір усіх
+            // процесів системи щосекунди — марна робота. Список
+            // оновлюється лише вручну (RefreshProcesses) з форми ПК.
             if (IsAudioPage(page))
             {
                 RequestAudioPoll();
             }
+        }
+
+        // Повторна публікація актуального стану аудіо та медіа у події UI.
+        // Викликається при розгортанні вікна з трею, де події не малювались.
+        public void RequestUiRefresh()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            RunOnUi(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                MasterAudioChanged?.Invoke(_audio.GetMasterVolume(), _audio.GetMute());
+                MicChanged?.Invoke(_audio.GetMicMute());
+                AppAudioChanged?.Invoke(_audio.GetAppSessions());
+                TrackChanged?.Invoke(_lastTrack);
+            });
         }
 
         // Ручне оновлення списку процесів для форми: єдиний шлях,
@@ -289,6 +315,7 @@ namespace WorkstationControlServer.Core
 
         private void TrackMonitor_TrackChanged(TrackState track)
         {
+            _lastTrack = track;
             TrackChanged?.Invoke(track);
         }
 

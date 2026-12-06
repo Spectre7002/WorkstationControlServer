@@ -100,7 +100,11 @@ void AppState::markPcActivity()
 void AppState::setTelemetry(const TelemetryView& view)
 {
     lock();
+    // Номер оновлення живе в стані, а не в пакеті: серіалізатор ПК
+    // надсилає той самий набір полів, тому інкремент робимо тут.
+    uint32_t nextSeq = _data.tele.seq + 1;
     _data.tele = view;
+    _data.tele.seq = nextSeq;
     unlock();
 }
 
@@ -149,15 +153,6 @@ void AppState::setMedia(const char* title, const char* artist, bool playing, int
     copyUtf8(_data.media.artist, sizeof(_data.media.artist), artist);
     _data.media.playing = playing;
     _data.media.artId = artId > 0 ? artId : 0;
-    unlock();
-}
-
-void AppState::setProfile(const char* profile, const char* tag, bool autoSwitch)
-{
-    lock();
-    copyUtf8(_data.profile, sizeof(_data.profile), profile);
-    copyUtf8(_data.profileTag, sizeof(_data.profileTag), tag);
-    _data.autoSwitch = autoSwitch;
     unlock();
 }
 

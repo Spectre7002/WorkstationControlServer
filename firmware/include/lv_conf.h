@@ -1,6 +1,6 @@
 /**
  * @file lv_conf.h
- * Configuration file for v8.4.0
+ * Configuration file for v8.3.11
  */
 
 /*
@@ -71,8 +71,10 @@
  *You will see an error log message if there wasn't enough buffers. */
 #define LV_MEM_BUF_MAX_NUM 16
 
-/*Use the standard `memcpy` and `memset` instead of LVGL's own functions. (Might or might not be faster).*/
-#define LV_MEMCPY_MEMSET_STD 0
+/*Use the standard `memcpy` and `memset` instead of LVGL's own functions.
+ *На ESP32-S3 стандартні memcpy/memset оптимізовані під апаратуру
+ *і швидші за вбудовані функції LVGL.*/
+#define LV_MEMCPY_MEMSET_STD 1
 
 /*====================
    HAL SETTINGS
@@ -751,8 +753,10 @@
 * EXAMPLES
 *==================*/
 
-/*Enable the examples to be built with the library*/
-#define LV_BUILD_EXAMPLES 1
+/*Enable the examples to be built with the library.
+ *Приклади не потрібні: вимкнено, щоб прискорити збірку
+ *та зменшити розмір прошивки.*/
+#define LV_BUILD_EXAMPLES 0
 
 /*===================
  * DEMO USAGE
