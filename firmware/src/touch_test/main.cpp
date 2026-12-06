@@ -22,6 +22,10 @@
 #include "AppSerial.hpp"
 #include "TouchCalibration.hpp"
 
+#if !ARDUINO_USB_MODE && !ARDUINO_USB_CDC_ON_BOOT
+USBCDC USBSerial;
+#endif
+
 static LGFX lcd;
 
 static constexpr int32_t  TARGET_MARGIN = 26;

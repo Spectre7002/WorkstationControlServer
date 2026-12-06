@@ -19,6 +19,10 @@
 #include "LGFX_Config.hpp"
 #include "AppSerial.hpp"
 
+#if !ARDUINO_USB_MODE && !ARDUINO_USB_CDC_ON_BOOT
+USBCDC USBSerial;
+#endif
+
 static LGFX lcd;
 
 static constexpr uint32_t STEP_MS     = 1800; // тривалість кроку демо

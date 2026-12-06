@@ -4,7 +4,8 @@
 //   ядро 0 - serial (rx/tx протоколу), тут же Arduino loop;
 //   ядро 1 - LVGL (lv_timer_handler кожні 5 мс) і watchdog.
 //
-// Пороги: Serial (USB CDC) - логи, Serial0 (UART0/CH340) - протокол.
+// Порти: Serial (UART0/CH340, 921600 бод) - протокол,
+//        USBSerial (TinyUSB CDC) - логи, USBMSC - віртуальний диск.
 
 #include <Arduino.h>
 #include <esp_task_wdt.h>
@@ -14,6 +15,11 @@
 #include "Display.hpp"
 #include "SerialLink.hpp"
 #include "Ui.hpp"
+#include "UsbStorage.hpp"
+
+#if !ARDUINO_USB_MODE && !ARDUINO_USB_CDC_ON_BOOT
+USBCDC USBSerial;
+#endif
 
 // WDT керується з UI-задачі, тому заголовок потрібен саме там.
 
@@ -21,8 +27,27 @@ AppState g_state;
 
 void setup()
 {
-    testPortsBegin();
+    testPortsBegin(false);
+
+    const bool mscReady = usbStorage::begin();
+
+#if !ARDUINO_USB_MODE
+    USB.productName("WorkstationControl");
+    USB.manufacturerName("Spectre7002");
+    USB.begin();
+#endif
+
     logLn("[APP] старт прошивки 0.2.0 (етап 5)");
+    if (mscReady)
+    {
+        logf("[USB] MSC готовий: %lu блоків по %u байт",
+             (unsigned long)usbStorage::blockCount(),
+             (unsigned)usbStorage::blockSize());
+    }
+    else
+    {
+        logLn("[USB] УВАГА: не вдалося ініціалізувати FFat/USBMSC");
+    }
 
     reportPsram("APP");
     logf("[APP] вільна внутрішня RAM: %u байт", (unsigned)ESP.getFreeHeap());

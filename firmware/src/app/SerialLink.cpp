@@ -135,7 +135,7 @@ void SerialLink::rxLoop()
 
     for (;;)
     {
-        int available = Serial0.available();
+        int available = ProtoSerial.available();
         if (available <= 0)
         {
             vTaskDelay(pdMS_TO_TICKS(2));
@@ -144,7 +144,7 @@ void SerialLink::rxLoop()
 
         while (available-- > 0)
         {
-            int value = Serial0.read();
+            int value = ProtoSerial.read();
             if (value < 0)
             {
                 break;
@@ -481,9 +481,9 @@ void SerialLink::writeLine(const char* line)
         xSemaphoreTake(_writeMtx, portMAX_DELAY);
     }
 
-    Serial0.write((const uint8_t*)line, strlen(line));
-    Serial0.write('\n');
-    Serial0.flush();
+    ProtoSerial.write((const uint8_t*)line, strlen(line));
+    ProtoSerial.write('\n');
+    ProtoSerial.flush();
 
     if (_writeMtx != nullptr)
     {

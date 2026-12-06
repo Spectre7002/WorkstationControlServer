@@ -5,10 +5,27 @@
 #include <freertos/semphr.h>
 #include <stdarg.h>
 
-// Розділення портів (етап 4, п. 2 плану):
-//   Serial  -> нативний USB CDC, лише логи;
-//   Serial0 -> UART0 (CH340, GPIO43 TX / GPIO44 RX), тут протокол з ПК.
+// Розділення портів:
+//   ARDUINO_USB_CDC_ON_BOOT=0, ARDUINO_USB_MODE=0 (TinyUSB OTG):
+//     Serial    -> UART0 (TTL / CH340, GPIO43 TX / GPIO44 RX, 921600 бод): протокол з ПК;
+//     USBSerial -> нативний USB OTG CDC: лише відлагоджувальні логи;
+//     USBMSC    -> нативний USB OTG Mass Storage: віртуальний диск.
 // У протокольний порт пишемо тільки навмисні рядки протоколу.
+
+#if ARDUINO_USB_CDC_ON_BOOT
+#define ProtoSerial Serial0
+#define LogSerial   Serial
+#else
+#define ProtoSerial Serial
+#if !ARDUINO_USB_MODE
+#include <USB.h>
+#include <USBCDC.h>
+extern USBCDC USBSerial;
+#define LogSerial USBSerial
+#else
+#define LogSerial Serial
+#endif
+#endif
 
 static constexpr uint32_t PROTO_BAUD  = 921600;
 static constexpr int      PIN_UART0_RX = 44;
@@ -26,16 +43,24 @@ inline SemaphoreHandle_t& logMutex()
     return mutex;
 }
 
-inline void testPortsBegin()
+inline void testPortsBegin(bool startUsb = true)
 {
-    Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+    LogSerial.begin(115200);
+#elif !ARDUINO_USB_MODE
+    USBSerial.begin();
+    if (startUsb)
+    {
+        USB.begin();
+    }
+#endif
 
     // Збільшені апаратні буфери UART0: на 921600 бод під час парсингу JSON
     // і прийому чанків обкладинок дефолтного буфера не вистачає.
-    Serial0.setRxBufferSize(4096);
-    Serial0.setTxBufferSize(1024);
+    ProtoSerial.setRxBufferSize(4096);
+    ProtoSerial.setTxBufferSize(1024);
 
-    Serial0.begin(PROTO_BAUD, SERIAL_8N1, PIN_UART0_RX, PIN_UART0_TX);
+    ProtoSerial.begin(PROTO_BAUD, SERIAL_8N1, PIN_UART0_RX, PIN_UART0_TX);
     delay(20);
 }
 
@@ -47,7 +72,7 @@ inline void logLn(const char* text)
         xSemaphoreTake(mutex, portMAX_DELAY);
     }
 
-    Serial.println(text);
+    LogSerial.println(text);
 
     if (mutex != nullptr)
     {
@@ -69,7 +94,7 @@ inline void logf(const char* fmt, ...)
         xSemaphoreTake(mutex, portMAX_DELAY);
     }
 
-    Serial.println(buf);
+    LogSerial.println(buf);
 
     if (mutex != nullptr)
     {
@@ -107,13 +132,13 @@ inline size_t reportPsram(const char* tag)
 // Один навмисний рядок у протокольний порт: перевірка, що UART0/CH340 живі.
 inline void protoProbe(const char* tag)
 {
-    Serial0.printf("{\"boot\":\"%s\"}\n", tag);
-    Serial0.flush();
+    ProtoSerial.printf("{\"boot\":\"%s\"}\n", tag);
+    ProtoSerial.flush();
 }
 
 // Періодичне "серце" у протокольний порт (лише для тестових скетчів).
 inline void protoHeartbeat(uint32_t counter)
 {
-    Serial0.printf("{\"hb\":%lu}\n", (unsigned long)counter);
-    Serial0.flush();
+    ProtoSerial.printf("{\"hb\":%lu}\n", (unsigned long)counter);
+    ProtoSerial.flush();
 }
