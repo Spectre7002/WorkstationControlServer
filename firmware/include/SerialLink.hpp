@@ -22,7 +22,10 @@ enum OutType : uint8_t
     OUT_APP_MUTE,
     OUT_MEDIA,
     OUT_BRIGHTNESS,
-    OUT_SYSTEM
+    OUT_SYSTEM,
+    OUT_STRESS_START,
+    OUT_STRESS_STOP,
+    OUT_SESSION_RESET
 };
 
 struct OutMsg
@@ -49,6 +52,9 @@ public:
     bool sendMedia(const char* action);
     bool sendBrightness(int value);
     bool sendSystem(const char* action);
+    bool sendStressStart(const char* target);
+    bool sendStressStop();
+    bool sendSessionReset();
 
     // Поки користувач тягне ползунок, вхідні vol/apps ігноруються,
     // щоб відлуння з ПК не смикало повзунок під пальцем.
@@ -85,10 +91,8 @@ private:
     int      _pendingVolume = -1;
     uint32_t _lastVolumeSent = 0;
 
-    // Швидке перетягування ползунків забиває чергу, і критичні події
-    // (сторінка, mute) починають відкидатися. Тому гучність програм і
-    // яскравість не йдуть у чергу напряму, а коалесуються: зберігається
-    // лише останнє невідправлене значення кожного типу.
+    // Зберігаємо останній стан mute, гучності програм і яскравості окремо,
+    // щоб переповнення черги не відкидало важливі керування.
     SemaphoreHandle_t _pendMtx = nullptr;
 
     struct PendingAppVol
@@ -99,6 +103,8 @@ private:
     };
 
     PendingAppVol _pendingAppVol[MAX_APPS];
+    int           _pendingMute = -1;
+    int           _pendingMicMute = -1;
     int           _pendingBrightness = -1;
     uint32_t      _lastBrightnessSent = 0;
 

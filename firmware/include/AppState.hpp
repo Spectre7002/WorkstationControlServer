@@ -41,6 +41,12 @@ struct TelemetryView
     float ramUsed = 0.0f;
     float ramTotal = 0.0f;
     int   ramMts = 0;
+    bool  stressActive = false;
+    char  stress[33] = { 0 };
+    int   sessionSec = 0;
+    int   maxCpuTemp = 0;
+    int   maxGpuTemp = 0;
+    float avgCpuLoad = 0.0f;
     // "HH:mm" з ПК. Порожній рядок - локальний годинник плати.
     char  time[TIME_LEN + 1] = { 0 };
 };
@@ -92,6 +98,11 @@ struct AppSnapshot
 {
     bool           pcOnline = false;
     TelemetryView  tele;
+    static constexpr uint8_t TELEMETRY_HISTORY_LEN = 80;
+    uint8_t        cpuTempHistory[TELEMETRY_HISTORY_LEN] = { 0 };
+    uint8_t        gpuTempHistory[TELEMETRY_HISTORY_LEN] = { 0 };
+    uint8_t        cpuTempHistoryCount = 0;
+    uint8_t        gpuTempHistoryCount = 0;
     NetworkView    net;
     AudioView      audio;
     AppAudioView   apps[MAX_APPS];

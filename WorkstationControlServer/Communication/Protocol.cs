@@ -8,6 +8,8 @@ using WorkstationControlServer.Core;
 using WorkstationControlServer.Models;
 using WorkstationControlServer.ProcessManagement;
 using WorkstationControlServer.Sensors;
+using WorkstationControlServer.Statistics;
+using WorkstationControlServer.StressTest;
 
 namespace WorkstationControlServer.Communication
 {
@@ -23,7 +25,10 @@ namespace WorkstationControlServer.Communication
         AppMute,
         Media,
         Brightness,
-        System
+        System,
+        StressStart,
+        StressStop,
+        SessionReset
     }
 
     public sealed class EspCommand
@@ -106,6 +111,64 @@ namespace WorkstationControlServer.Communication
                     total = Math.Round(data.RamTotalGB, 1),
                     mts = data.RamSpeedMts
                 }
+            };
+
+            return JsonSerializer.Serialize(result, JsonOptions);
+        }
+
+        // Пакет для вкладок «Стрес» і «Сеанс»: поточні навантаження,
+        // пікові значення та ковзне середнє за сеанс. Надсилається раз
+        // на секунду (у межах 500–1000 мс із плану).
+        public static string StressTelemetry(
+            TelemetryData data,
+            SessionStats stats,
+            string stressStatus,
+            int sessionSeconds,
+            string time = "")
+        {
+            if (data == null)
+            {
+                throw new ArgumentNullException(nameof(data));
+            }
+
+            if (stats == null)
+            {
+                throw new ArgumentNullException(nameof(stats));
+            }
+
+            string status = CutUtf8(stressStatus, 32);
+            bool active = status.Length > 0 &&
+                !string.Equals(status, StressManager.StatusNone, StringComparison.OrdinalIgnoreCase);
+
+            // Пакет "stress" замінює звичайний "tele" на вкладках тестів і
+            // сеансу, тому містить усі поля TelemetryView. Інакше прошивка
+            // затирала б RAM %, частоти, потужність і годинник нулями.
+            object? cpuPower = data.CpuPowerWatts >= 0 ? data.CpuPowerWatts : (object?)null;
+            object? gpuPower = data.GpuPowerWatts >= 0 ? data.GpuPowerWatts : (object?)null;
+
+            object result = new
+            {
+                t = "stress",
+                time = CutUtf8(time, 8),
+                cpu_load = Math.Clamp(data.CpuLoad, 0, 100),
+                cpu_temp = Math.Max(0, data.CpuTemperature),
+                cpu_clk = Math.Max(0, data.CpuClock),
+                cpu_p = cpuPower,
+                gpu_load = Math.Clamp(data.GpuLoad, 0, 100),
+                gpu_temp = Math.Max(0, data.GpuTemperature),
+                gpu_clk = Math.Max(0, data.GpuClock),
+                gpu_est = data.GpuTempIsEstimated ? 1 : 0,
+                gpu_p = gpuPower,
+                ram_used = Math.Round(Math.Max(0.0, data.RamUsedGB), 1),
+                ram_total = Math.Round(Math.Max(0.0, data.RamTotalGB), 1),
+                ram_pct = Math.Clamp(data.RamUsagePercent, 0, 100),
+                ram_mts = Math.Max(0, data.RamSpeedMts),
+                stress_active = active ? 1 : 0,
+                stress = status,
+                session_sec = Math.Max(0, sessionSeconds),
+                max_cpu_temp = stats.MaxCpuTemperature,
+                max_gpu_temp = stats.MaxGpuTemperature,
+                avg_cpu_load = Math.Round(stats.AvgCpuLoad, 1)
             };
 
             return JsonSerializer.Serialize(result, JsonOptions);
@@ -265,8 +328,14 @@ namespace WorkstationControlServer.Communication
 
                 if (!TryGetString(root, "c", out string commandName) || commandName.Length == 0)
                 {
-                    error = "missing c";
-                    return false;
+                    // Новий формат команд від ESP32: {"cmd":"stress_start",...}.
+                    // Старий "c" підтримуємо паралельно, доки прошивка не
+                    // перейде на cmd повністю.
+                    if (!TryGetString(root, "cmd", out commandName) || commandName.Length == 0)
+                    {
+                        error = "missing c";
+                        return false;
+                    }
                 }
 
                 switch (commandName)
@@ -394,6 +463,34 @@ namespace WorkstationControlServer.Communication
                         }
 
                         command = new EspCommand { Type = EspCommandType.System, Action = systemAction };
+                        return true;
+
+                    case "stress_start":
+                        if (!TryGetString(root, "target", out string stressTarget) || stressTarget.Length == 0)
+                        {
+                            error = "missing target";
+                            return false;
+                        }
+
+                        stressTarget = stressTarget.Trim().ToUpperInvariant();
+                        if (stressTarget != StressManager.TargetCpu &&
+                            stressTarget != StressManager.TargetGpu &&
+                            stressTarget != StressManager.TargetRam &&
+                            stressTarget != StressManager.TargetAll)
+                        {
+                            error = "bad stress target";
+                            return false;
+                        }
+
+                        command = new EspCommand { Type = EspCommandType.StressStart, Action = stressTarget };
+                        return true;
+
+                    case "stress_stop":
+                        command = new EspCommand { Type = EspCommandType.StressStop };
+                        return true;
+
+                    case "session_reset":
+                        command = new EspCommand { Type = EspCommandType.SessionReset };
                         return true;
 
                     default:

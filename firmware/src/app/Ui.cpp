@@ -4,7 +4,6 @@
 #include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
 #include <lvgl.h>
-#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -124,15 +123,14 @@ static int appendTemp(char* text, size_t size, int pos, int temp, int critThresh
 
 enum Screen : uint8_t
 {
-    SCR_DASHBOARD = 0,
-    SCR_AUDIO,
-    SCR_MEDIA,
-    SCR_SYSTEM,
+    SCR_MONITOR = 0,
+    SCR_TESTS,
+    SCR_SESSION,
     SCR_COUNT
 };
 
-static const char* PAGE_NAMES[SCR_COUNT] = { "dashboard", "audio", "media", "system" };
-static const char* TAB_TITLES[SCR_COUNT] = { "ОГЛЯД", "ЗВУК", "МЕДІА", "СИСТЕМА" };
+static const char* PAGE_NAMES[SCR_COUNT] = { "dashboard", "stress", "session" };
+static const char* TAB_TITLES[SCR_COUNT] = { "МОНІТОР", "ТЕСТИ", "СЕСІЯ" };
 
 // ---------- LVGL буфери ----------
 static lv_disp_draw_buf_t s_drawBuf;
@@ -159,40 +157,24 @@ static lv_obj_t* s_ramLabel = nullptr;
 static lv_obj_t* s_netLabel = nullptr;
 static lv_obj_t* s_netSpeed = nullptr;
 
-// System: лічильники TX/RX переїхали сюди (у статус-барі тепер годинник).
-static lv_obj_t* s_systemCounters = nullptr;
+// Tests
+static lv_obj_t* s_stressButtons[5] = { nullptr };
 
-// Audio
-static lv_obj_t* s_masterSlider = nullptr;
-static lv_obj_t* s_masterLabel = nullptr;
-static lv_obj_t* s_muteBtn = nullptr;
-static lv_obj_t* s_micBtn = nullptr;
-static lv_obj_t* s_appRows[MAX_APPS] = { nullptr };
-static lv_obj_t* s_appName[MAX_APPS] = { nullptr };
-static lv_obj_t* s_appSlider[MAX_APPS] = { nullptr };
-static lv_obj_t* s_appMute[MAX_APPS] = { nullptr };
-static lv_obj_t* s_appEmptyLabel = nullptr;
-static char      s_appRowName[MAX_APPS][NAME_LEN + 1];
+// Session
+static lv_obj_t* s_sessionTime = nullptr;
+static lv_obj_t* s_sessionMaxCpu = nullptr;
+static lv_obj_t* s_sessionMaxGpu = nullptr;
+static lv_obj_t* s_sessionAvgCpu = nullptr;
 
-// Media
-static lv_obj_t* s_mediaTitle = nullptr;
-static lv_obj_t* s_mediaArtist = nullptr;
-static lv_obj_t* s_mediaState = nullptr;
-static lv_obj_t* s_mediaToggleLabel = nullptr;
+// Fullscreen temperature chart
+static lv_obj_t* s_fullscreenChartScreen = nullptr;
+static lv_obj_t* s_fullscreenChart = nullptr;
+static lv_obj_t* s_fullscreenChartTitle = nullptr;
+static lv_chart_series_t* s_fullscreenChartSeries = nullptr;
+static bool s_fullscreenChartMode = false;
+static bool s_fullscreenChartCpu = true;
 
-// Обкладинка: пікселі живуть у PSRAM, дескриптор LVGL лише посилається
-// на них. Буфер не перевиділяється на кожен трек.
-static lv_obj_t*      s_mediaArt = nullptr;
-static uint8_t*       s_artPixels = nullptr;
-static lv_img_dsc_t   s_artDsc;
-static int            s_artShown = 0;
-
-// System
-static lv_obj_t* s_brightSlider = nullptr;
-static lv_obj_t* s_brightLabel = nullptr;
-
-static Screen s_active = SCR_DASHBOARD;
-static bool   s_syncing = false;
+static Screen s_active = SCR_MONITOR;
 static uint32_t s_lastRefresh = 0;
 static AppSnapshot s_snap;
 
@@ -223,31 +205,6 @@ static void setLabelIfChanged(lv_obj_t* label, const char* text)
     }
 
     lv_label_set_text(label, text);
-}
-
-// lv_obj_add_state/lv_obj_clear_state смикають перемальовку навіть коли
-// стан не змінюється. Перевіряємо прапорець самостійно і виходимо,
-// якщо він уже такий, як треба.
-static void setCheckedStateIfChanged(lv_obj_t* obj, bool checked)
-{
-    if (obj == nullptr)
-    {
-        return;
-    }
-
-    if (lv_obj_has_state(obj, LV_STATE_CHECKED) == checked)
-    {
-        return;
-    }
-
-    if (checked)
-    {
-        lv_obj_add_state(obj, LV_STATE_CHECKED);
-    }
-    else
-    {
-        lv_obj_clear_state(obj, LV_STATE_CHECKED);
-    }
 }
 
 static lv_obj_t* makeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color)
@@ -281,28 +238,6 @@ static lv_obj_t* makeButton(lv_obj_t* parent, const char* text, const lv_font_t*
     return btn;
 }
 
-// Товстий ползунок: сама смуга 26 px, повзунок 44x44.
-static lv_obj_t* makeSlider(lv_obj_t* parent, int32_t w)
-{
-    lv_obj_t* slider = lv_slider_create(parent);
-    lv_obj_set_width(slider, w);
-    lv_obj_set_height(slider, 26);
-    lv_slider_set_range(slider, 0, 100);
-    lv_slider_set_value(slider, 0, LV_ANIM_OFF);
-
-    lv_obj_set_style_bg_color(slider, lv_color_hex(COL_PANEL_HI), LV_PART_MAIN);
-    lv_obj_set_style_radius(slider, 13, LV_PART_MAIN);
-
-    lv_obj_set_style_bg_color(slider, lv_color_hex(COL_ACCENT), LV_PART_INDICATOR);
-    lv_obj_set_style_radius(slider, 13, LV_PART_INDICATOR);
-
-    lv_obj_set_style_bg_color(slider, lv_color_hex(COL_TEXT), LV_PART_KNOB);
-    lv_obj_set_style_pad_all(slider, 10, LV_PART_KNOB);
-    lv_obj_set_style_radius(slider, LV_RADIUS_CIRCLE, LV_PART_KNOB);
-
-    return slider;
-}
-
 static void styleBar(lv_obj_t* bar, uint32_t color)
 {
     lv_obj_set_height(bar, 22);
@@ -315,8 +250,10 @@ static void styleBar(lv_obj_t* bar, uint32_t color)
 
 // ---------- події ----------
 static void refreshDashboard();
-static void refreshAudio();
-static void refreshMedia();
+static void refreshTests();
+static void refreshSession();
+static void openFullscreenChart(bool cpu);
+static void refreshFullscreenChart();
 
 static void activateTab(Screen target, bool sendPage)
 {
@@ -354,14 +291,14 @@ static void activateTab(Screen target, bool sendPage)
     g_state.snapshot(&s_snap);
     switch (target)
     {
-    case SCR_DASHBOARD:
+    case SCR_MONITOR:
         refreshDashboard();
         break;
-    case SCR_AUDIO:
-        refreshAudio();
+    case SCR_TESTS:
+        refreshTests();
         break;
-    case SCR_MEDIA:
-        refreshMedia();
+    case SCR_SESSION:
+        refreshSession();
         break;
     default:
         break;
@@ -385,152 +322,36 @@ static void onTabClicked(lv_event_t* e)
     activateTab(target, true);
 }
 
-static void onMasterSlider(lv_event_t* e)
+static void onStressClicked(lv_event_t* e)
 {
-    lv_event_code_t code = lv_event_get_code(e);
-
-    if (code == LV_EVENT_PRESSED)
+    const char* target = (const char*)lv_event_get_user_data(e);
+    if (target != nullptr)
     {
-        // Палець тільки торкнувся: вже закриваємо вікно відлуння,
-        // щоб перший же пакет з ПК не смикнув повзунок.
-        g_link.suppressEcho();
-        return;
+        if (strcmp(target, "STOP") == 0)
+        {
+            g_link.sendStressStop();
+        }
+        else
+        {
+            g_link.sendStressStart(target);
+        }
+        logf("[UI] stress target=%s", target);
     }
-
-    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
-    {
-        // Після відпускання ПК ще може прислати запізніле підтвердження,
-        // тому вікно продовжується, а не закривається.
-        g_link.suppressEcho();
-        return;
-    }
-
-    if (s_syncing)
-    {
-        return;
-    }
-
-    int value = (int)lv_slider_get_value(s_masterSlider);
-    char text[16];
-    snprintf(text, sizeof(text), "%d%%", value);
-    lv_label_set_text(s_masterLabel, text);
-
-    g_link.suppressEcho();
-    g_link.sendVolume(value);
 }
 
-static void onMuteClicked(lv_event_t* e)
-{
-    bool muted = lv_obj_has_state(s_muteBtn, LV_STATE_CHECKED);
-    g_link.suppressEcho();
-    g_link.sendMute(muted);
-}
-
-static void onMicClicked(lv_event_t* e)
-{
-    bool muted = lv_obj_has_state(s_micBtn, LV_STATE_CHECKED);
-    g_link.suppressEcho();
-    g_link.sendMicMute(muted);
-}
-
-static void onAppSlider(lv_event_t* e)
-{
-    intptr_t index = (intptr_t)lv_event_get_user_data(e);
-    if (index < 0 || index >= MAX_APPS)
-    {
-        return;
-    }
-
-    lv_event_code_t code = lv_event_get_code(e);
-
-    if (code == LV_EVENT_PRESSED)
-    {
-        g_link.suppressEcho();
-        return;
-    }
-
-    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
-    {
-        // Запізнілий apps з ПК не має повертати повзунок назад.
-        g_link.suppressEcho();
-        return;
-    }
-
-    if (s_syncing)
-    {
-        return;
-    }
-
-    int value = (int)lv_slider_get_value((lv_obj_t*)lv_event_get_target(e));
-    g_link.suppressEcho();
-    g_link.sendAppVolume(s_appRowName[index], value);
-}
-
-static void onAppMute(lv_event_t* e)
-{
-    intptr_t index = (intptr_t)lv_event_get_user_data(e);
-    if (index < 0 || index >= MAX_APPS)
-    {
-        return;
-    }
-
-    bool muted = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
-    g_link.suppressEcho();
-    g_link.sendAppMute(s_appRowName[index], muted);
-}
-
-static void onMediaClicked(lv_event_t* e)
-{
-    const char* action = (const char*)lv_event_get_user_data(e);
-    g_link.sendMedia(action);
-}
-
-static void onBrightness(lv_event_t* e)
-{
-    lv_event_code_t code = lv_event_get_code(e);
-
-    // PRESSED/RELEASED/PRESS_LOST не мають слати пакет: інакше при
-    // відпусканні пальця "bright" іде двічі. Робимо так само, як у
-    // onMasterSlider / onAppSlider.
-    if (code == LV_EVENT_PRESSED)
-    {
-        g_link.suppressEcho();
-        return;
-    }
-
-    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST)
-    {
-        g_link.suppressEcho();
-        return;
-    }
-
-    if (s_syncing)
-    {
-        return;
-    }
-
-    int value = (int)lv_slider_get_value(s_brightSlider);
-    char text[16];
-    snprintf(text, sizeof(text), "%d%%", value);
-    setLabelIfChanged(s_brightLabel, text);
-
-    g_link.suppressEcho();
-    g_link.sendBrightness(value);
-}
-
-static void onSystemClicked(lv_event_t* e)
-{
-    const char* action = (const char*)lv_event_get_user_data(e);
-    g_link.sendSystem(action);
-    logf("[UI] sys=%s", action);
-}
-
-static void closeConfirm();
-
-static void onConfirmNo(lv_event_t* e)
+static void onSessionResetClicked(lv_event_t* e)
 {
     (void)e;
-    closeConfirm();
+    g_link.sendSessionReset();
+    logLn("[UI] session_reset");
+}
+
+static void onChartClicked(lv_event_t* e)
+{
+    const char* chart = (const char*)lv_event_get_user_data(e);
+    openFullscreenChart(chart != nullptr &&
+                        strcmp(chart, "CPU") == 0);
+    logf("[UI] chart=%s", chart != nullptr ? chart : "");
 }
 
 // ---------- екрани ----------
@@ -552,7 +373,7 @@ static lv_obj_t* makeMetricRow(lv_obj_t* parent, const char* title, uint32_t col
                                lv_obj_t** barOut, lv_obj_t** labelOut)
 {
     lv_obj_t* row = lv_obj_create(parent);
-    lv_obj_set_size(row, SCREEN_W - 16, 58);
+    lv_obj_set_size(row, SCREEN_W - 16, 54);
     lv_obj_set_style_bg_color(row, lv_color_hex(COL_PANEL), 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(row, 0, 0);
@@ -626,16 +447,17 @@ static void buildDashboard()
     lv_obj_set_pos(cpuRow, 0, 0);
 
     lv_obj_t* gpuRow = makeMetricRow(scr, "GPU", COL_WARN, &s_gpuBar, &s_gpuLabel);
-    lv_obj_set_pos(gpuRow, 0, 62);
+    lv_obj_set_pos(gpuRow, 0, 58);
 
     lv_obj_t* ramRow = makeMetricRow(scr, "RAM", COL_OK, &s_ramBar, &s_ramLabel);
-    lv_obj_set_pos(ramRow, 0, 124);
+    lv_obj_set_pos(ramRow, 0, 116);
 
-    // CONTENT_H = 234, три рядки по 58 з відступами займають 182,
-    // тому панель мережі отримує 44 px і не виходить за екран.
+    // У контент-зоні вкладки лишається 218 px (234 - 2*8 padding).
+    // Три рядки по 54 із зазором 4 та панель мережі 40 px вкладаються
+    // рівно: 116 + 54 + 4 + 40 = 214.
     lv_obj_t* netPanel = lv_obj_create(scr);
-    lv_obj_set_size(netPanel, SCREEN_W - 16, 44);
-    lv_obj_set_pos(netPanel, 0, 186);
+    lv_obj_set_size(netPanel, SCREEN_W - 16, 40);
+    lv_obj_set_pos(netPanel, 0, 174);
     stylePanel(netPanel);
     lv_obj_set_style_pad_all(netPanel, 4, 0);
 
@@ -643,305 +465,207 @@ static void buildDashboard()
     // Раніше все було в одному рядку і при довгих IPv6 накладалося.
     s_netLabel = makeLabel(netPanel, &lv_font_ui_20, COL_TEXT);
     lv_label_set_text(s_netLabel, "Мережа: --");
-    lv_obj_set_pos(s_netLabel, 0, -2);
+    lv_obj_set_pos(s_netLabel, 0, 0);
 
     s_netSpeed = makeLabel(netPanel, &lv_font_ui_14, COL_TEXT_DIM);
     lv_label_set_text(s_netSpeed, "");
     lv_obj_set_pos(s_netSpeed, 0, 20);
 
-    s_screen[SCR_DASHBOARD] = scr;
+    s_screen[SCR_MONITOR] = scr;
 }
 
-static void buildAudio()
+static void buildTests()
 {
     lv_obj_t* scr = makeScreen(s_root);
-    lv_obj_set_style_pad_all(scr, 8, 0);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Майстер-гучність
-    lv_obj_t* volPanel = lv_obj_create(scr);
-    lv_obj_set_size(volPanel, SCREEN_W - 16, 54);
-    lv_obj_set_pos(volPanel, 0, 0);
-    stylePanel(volPanel);
-    lv_obj_set_style_pad_all(volPanel, 4, 0);
+    const int32_t gap = 8;
+    const int32_t btnW = (SCREEN_W - 16 - gap) / 2;
+    const int32_t btnH = 66;
+    const char* names[5] = { "CPU", "GPU", "RAM", "EXTREME", "STOP" };
+    const char* targets[5] = { "CPU", "GPU", "RAM", "ALL", "STOP" };
 
-    s_masterLabel = makeLabel(volPanel, &lv_font_ui_20, COL_TEXT);
-    lv_label_set_text(s_masterLabel, "0%");
-    lv_obj_set_pos(s_masterLabel, 0, 4);
-
-    s_masterSlider = makeSlider(volPanel, SCREEN_W - 16 - 8 - 80);
-    lv_obj_set_pos(s_masterSlider, 72, 6);
-    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_PRESSED, nullptr);
-    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_PRESSING, nullptr);
-    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_VALUE_CHANGED, nullptr);
-    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_RELEASED, nullptr);
-    lv_obj_add_event_cb(s_masterSlider, onMasterSlider, LV_EVENT_PRESS_LOST, nullptr);
-
-    // Mute / Mic
-    s_muteBtn = makeButton(scr, "MUTE", &lv_font_ui_20, COL_PANEL, 58);
-    lv_obj_set_width(s_muteBtn, (SCREEN_W - 24) / 2);
-    lv_obj_set_pos(s_muteBtn, 0, 58);
-    lv_obj_add_flag(s_muteBtn, LV_OBJ_FLAG_CHECKABLE);
-    lv_obj_add_event_cb(s_muteBtn, onMuteClicked, LV_EVENT_VALUE_CHANGED, nullptr);
-
-    s_micBtn = makeButton(scr, "MIC MUTE", &lv_font_ui_20, COL_PANEL, 58);
-    lv_obj_set_width(s_micBtn, (SCREEN_W - 24) / 2);
-    lv_obj_set_pos(s_micBtn, (SCREEN_W - 24) / 2 + 8, 58);
-    lv_obj_add_flag(s_micBtn, LV_OBJ_FLAG_CHECKABLE);
-    lv_obj_add_event_cb(s_micBtn, onMicClicked, LV_EVENT_VALUE_CHANGED, nullptr);
-
-    // Список програм: прокручуваний контейнер під решту висоти.
-    lv_obj_t* list = lv_obj_create(scr);
-    lv_obj_set_size(list, SCREEN_W - 16, CONTENT_H - 124);
-    lv_obj_set_pos(list, 0, 122);
-    lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(list, 0, 0);
-    lv_obj_set_style_pad_all(list, 0, 0);
-    lv_obj_set_style_pad_row(list, 6, 0);
-    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
-
-    for (int i = 0; i < MAX_APPS; ++i)
+    for (int i = 0; i < 5; i++)
     {
-        // Flex-розмітка замість абсолютних координат: ползунок тягнеться,
-        // кнопка M має фіксовану ширину, між ними гарантований відступ.
-        lv_obj_t* row = lv_obj_create(list);
-        lv_obj_set_size(row, SCREEN_W - 16, 56);
-        lv_obj_set_style_bg_color(row, lv_color_hex(COL_PANEL), 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_set_style_radius(row, 10, 0);
-        lv_obj_set_style_pad_all(row, 6, 0);
-        lv_obj_set_style_pad_column(row, 12, 0);   // відступ між елементами
-        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        uint32_t color = i == 3 ? COL_WARN : (i == 4 ? COL_DANGER : COL_PANEL);
+        lv_obj_t* btn = makeButton(scr, names[i], &lv_font_ui_20, color, btnH);
+        lv_obj_set_width(btn, i == 4 ? SCREEN_W - 16 : btnW);
+        if (i < 4)
+        {
+            // makeScreen уже додає відступ 8 px: координати всередині
+            // контент-зони починаються з нуля, інакше правий стовпець
+            // виходив за екран на 8 px.
+            lv_obj_set_pos(btn, (i % 2) * (btnW + gap),
+                           (i / 2) * (btnH + gap));
+        }
+        else
+        {
+            lv_obj_set_pos(btn, 0, 2 * (btnH + gap));
+        }
 
-        lv_obj_t* name = makeLabel(row, &lv_font_ui_14, COL_TEXT);
-        lv_obj_set_width(name, 104);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-
-        lv_obj_t* slider = makeSlider(row, 100);
-        lv_obj_set_height(slider, 22);
-        lv_obj_set_flex_grow(slider, 1);           // займає весь вільний простір
-        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_PRESSED, (void*)(intptr_t)i);
-        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_PRESSING, (void*)(intptr_t)i);
-        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_VALUE_CHANGED, (void*)(intptr_t)i);
-        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_RELEASED, (void*)(intptr_t)i);
-        lv_obj_add_event_cb(slider, onAppSlider, LV_EVENT_PRESS_LOST, (void*)(intptr_t)i);
-
-        lv_obj_t* mute = lv_btn_create(row);
-        lv_obj_set_size(mute, 52, 44);             // фіксована ширина
-        lv_obj_set_style_bg_color(mute, lv_color_hex(COL_PANEL_HI), 0);
-        lv_obj_set_style_radius(mute, 8, 0);
-        lv_obj_set_style_shadow_width(mute, 0, 0);
-        lv_obj_add_flag(mute, LV_OBJ_FLAG_CHECKABLE);
-        lv_obj_add_event_cb(mute, onAppMute, LV_EVENT_VALUE_CHANGED, (void*)(intptr_t)i);
-
-        lv_obj_t* muteLabel = lv_label_create(mute);
-        lv_obj_set_style_text_font(muteLabel, &lv_font_ui_20, 0);
-        lv_obj_set_style_text_color(muteLabel, lv_color_hex(COL_TEXT), 0);
-        lv_label_set_text(muteLabel, "M");
-        lv_obj_center(muteLabel);
-
-        s_appRows[i] = row;
-        s_appName[i] = name;
-        s_appSlider[i] = slider;
-        s_appMute[i] = mute;
-        s_appRowName[i][0] = '\0';
+        lv_obj_add_event_cb(btn, onStressClicked, LV_EVENT_CLICKED,
+                            (void*)targets[i]);
+        s_stressButtons[i] = btn;
     }
 
-    s_appEmptyLabel = makeLabel(list, &lv_font_ui_14, COL_TEXT_DIM);
-    lv_label_set_text(s_appEmptyLabel, "Немає активних програм зі звуком");
-
-    s_screen[SCR_AUDIO] = scr;
+    s_screen[SCR_TESTS] = scr;
 }
 
-static void buildMedia()
+static void buildSession()
 {
     lv_obj_t* scr = makeScreen(s_root);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Обкладинка 80x80 зліва, текст праворуч: так само, як у формі ПК.
-    lv_obj_t* artPanel = lv_obj_create(scr);
-    lv_obj_set_size(artPanel, 96, 96);
-    lv_obj_set_pos(artPanel, 0, 0);
-    stylePanel(artPanel);
-    lv_obj_set_style_bg_color(artPanel, lv_color_hex(COL_PANEL_HI), 0);
-    lv_obj_set_style_pad_all(artPanel, 8, 0);
+    lv_obj_t* timePanel = lv_obj_create(scr);
+    lv_obj_set_size(timePanel, SCREEN_W - 16, 82);
+    lv_obj_set_pos(timePanel, 0, 0);
+    stylePanel(timePanel);
 
-    // Заглушка — світліша панель під картинкою: коли обкладинки немає,
-    // саме зображення приховане і видно цей фон.
-    s_mediaArt = lv_img_create(artPanel);
-    lv_obj_set_size(s_mediaArt, ART_SIZE, ART_SIZE);
-    lv_obj_center(s_mediaArt);
-    lv_obj_add_flag(s_mediaArt, LV_OBJ_FLAG_HIDDEN);
+    s_sessionTime = makeLabel(timePanel, &lv_font_ui_28, COL_TEXT);
+    lv_label_set_text(s_sessionTime, "Час: --:--");
+    lv_obj_set_pos(s_sessionTime, 8, 6);
 
-    lv_obj_t* panel = lv_obj_create(scr);
-    lv_obj_set_size(panel, SCREEN_W - 16 - 104, 96);
-    lv_obj_set_pos(panel, 104, 0);
-    stylePanel(panel);
+    s_sessionMaxCpu = makeLabel(timePanel, &lv_font_ui_20, COL_TEXT);
+    lv_label_set_text(s_sessionMaxCpu, "Max CPU: --°C");
+    lv_obj_set_pos(s_sessionMaxCpu, 8, 44);
 
-    s_mediaTitle = makeLabel(panel, &lv_font_ui_20, COL_TEXT);
-    lv_obj_set_width(s_mediaTitle, SCREEN_W - 16 - 104 - 16);
-    lv_label_set_long_mode(s_mediaTitle, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(s_mediaTitle, "Немає треку");
-    lv_obj_set_pos(s_mediaTitle, 0, 4);
+    s_sessionMaxGpu = makeLabel(timePanel, &lv_font_ui_20, COL_TEXT);
+    lv_label_set_text(s_sessionMaxGpu, "Max GPU: --°C");
+    lv_obj_align(s_sessionMaxGpu, LV_ALIGN_TOP_RIGHT, -8, 44);
 
-    s_mediaArtist = makeLabel(panel, &lv_font_ui_14, COL_TEXT_DIM);
-    lv_obj_set_width(s_mediaArtist, SCREEN_W - 16 - 104 - 16);
-    lv_label_set_long_mode(s_mediaArtist, LV_LABEL_LONG_DOT);
-    lv_label_set_text(s_mediaArtist, "");
-    lv_obj_set_pos(s_mediaArtist, 0, 34);
-
-    s_mediaState = makeLabel(panel, &lv_font_ui_14, COL_OK);
-    lv_label_set_text(s_mediaState, "СТОП");
-    lv_obj_set_pos(s_mediaState, 0, 58);
-
-    const int32_t btnW = (SCREEN_W - 16 - 16) / 3;
-    const int32_t btnY = 106;
-
-    lv_obj_t* prev = makeButton(scr, "< ПОПЕР", &lv_font_ui_20, COL_PANEL, 72);
-    lv_obj_set_width(prev, btnW);
-    lv_obj_set_pos(prev, 0, btnY);
-    lv_obj_add_event_cb(prev, onMediaClicked, LV_EVENT_CLICKED, (void*)"prev");
-
-    lv_obj_t* toggle = makeButton(scr, "ПУСК", &lv_font_ui_28, COL_ACCENT, 72);
-    lv_obj_set_width(toggle, btnW);
-    lv_obj_set_pos(toggle, btnW + 8, btnY);
-    lv_obj_add_event_cb(toggle, onMediaClicked, LV_EVENT_CLICKED, (void*)"toggle");
-    // Підпис змінюється за станом відтворення в refreshMedia().
-    s_mediaToggleLabel = lv_obj_get_child(toggle, 0);
-
-    lv_obj_t* next = makeButton(scr, "ДАЛІ >", &lv_font_ui_20, COL_PANEL, 72);
-    lv_obj_set_width(next, btnW);
-    lv_obj_set_pos(next, (btnW + 8) * 2, btnY);
-    lv_obj_add_event_cb(next, onMediaClicked, LV_EVENT_CLICKED, (void*)"next");
-
-    s_screen[SCR_MEDIA] = scr;
-}
-
-static void onConfirmYes(lv_event_t* e)
-{
-    const char* action = (const char*)lv_event_get_user_data(e);
-    g_link.sendSystem(action);
-    logf("[UI] sys(confirm)=%s", action);
-
-    closeConfirm();
-}
-
-// Власне вікно підтвердження замість lv_msgbox: у LVGL 8.3 немає
-// lv_btnmatrix_get_btn, а кнопки потрібні великі, під палець.
-static lv_obj_t* s_confirmBox = nullptr;
-
-static void closeConfirm()
-{
-    if (s_confirmBox != nullptr)
-    {
-        // Колбек викликається зсередини цього ж обʼєкта: синхронне видалення
-        // впаде на використанні звільненої памʼяті.
-        lv_obj_del_async(s_confirmBox);
-        s_confirmBox = nullptr;
-    }
-}
-
-static void showConfirm(const char* title, const char* text, const char* action)
-{
-    closeConfirm();
-
-    lv_obj_t* box = lv_obj_create(lv_scr_act());
-    s_confirmBox = box;
-    lv_obj_set_size(box, 380, 200);
-    lv_obj_center(box);
-    lv_obj_set_style_bg_color(box, lv_color_hex(COL_PANEL), 0);
-    lv_obj_set_style_border_width(box, 2, 0);
-    lv_obj_set_style_border_color(box, lv_color_hex(COL_ACCENT), 0);
-    lv_obj_set_style_radius(box, 12, 0);
-    lv_obj_set_style_pad_all(box, 12, 0);
-    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t* caption = makeLabel(box, &lv_font_ui_20, COL_TEXT);
-    lv_label_set_text(caption, title);
-    lv_obj_set_pos(caption, 0, 0);
-
-    lv_obj_t* message = makeLabel(box, &lv_font_ui_14, COL_TEXT_DIM);
-    lv_obj_set_pos(message, 0, 30);
-    lv_label_set_text(message, text);
-
-    const int32_t btnW = 168;
-    const int32_t btnH = 72;
-
-    lv_obj_t* no = makeButton(box, "СКАСУВАТИ", &lv_font_ui_20, COL_PANEL_HI, btnH);
-    lv_obj_set_width(no, btnW);
-    lv_obj_set_pos(no, 0, 88);
-    lv_obj_add_event_cb(no, onConfirmNo, LV_EVENT_CLICKED, nullptr);
-
-    lv_obj_t* yes = makeButton(box, "ТАК", &lv_font_ui_20, COL_DANGER, btnH);
-    lv_obj_set_width(yes, btnW);
-    lv_obj_set_pos(yes, btnW + 12, 88);
-    lv_obj_add_event_cb(yes, onConfirmYes, LV_EVENT_CLICKED, (void*)action);
-}
-
-static void onSleepClicked(lv_event_t* e)
-{
-    showConfirm("Сон", "Перевести ПК у сон?", "sleep");
-}
-
-static void onShutdownClicked(lv_event_t* e)
-{
-    showConfirm("Вимкнення", "Вимкнути ПК?", "shutdown");
-}
-
-static void buildSystem()
-{
-    lv_obj_t* scr = makeScreen(s_root);
+    s_sessionAvgCpu = makeLabel(scr, &lv_font_ui_20, COL_TEXT);
+    lv_label_set_text(s_sessionAvgCpu, "Середня CPU: --%");
+    lv_obj_set_pos(s_sessionAvgCpu, 8, 88);
 
     const int32_t btnW = (SCREEN_W - 16 - 8) / 2;
-    const int32_t btnH = 62;
+    lv_obj_t* cpuChart = makeButton(scr, "Графік CPU",
+                                    &lv_font_ui_20, COL_PANEL, 56);
+    lv_obj_set_width(cpuChart, btnW);
+    lv_obj_set_pos(cpuChart, 0, 120);
+    lv_obj_add_event_cb(cpuChart, onChartClicked, LV_EVENT_CLICKED,
+                        (void*)"CPU");
 
-    lv_obj_t* lock = makeButton(scr, "ЗАБЛОКУВАТИ", &lv_font_ui_20, COL_PANEL, btnH);
-    lv_obj_set_width(lock, btnW);
-    lv_obj_set_pos(lock, 0, 0);
-    lv_obj_add_event_cb(lock, onSystemClicked, LV_EVENT_CLICKED, (void*)"lock");
+    lv_obj_t* gpuChart = makeButton(scr, "Графік GPU",
+                                    &lv_font_ui_20, COL_PANEL, 56);
+    lv_obj_set_width(gpuChart, btnW);
+    lv_obj_set_pos(gpuChart, btnW + 8, 120);
+    lv_obj_add_event_cb(gpuChart, onChartClicked, LV_EVENT_CLICKED,
+                        (void*)"GPU");
 
-    lv_obj_t* screenOff = makeButton(scr, "ВИМК. ЕКРАН", &lv_font_ui_20, COL_PANEL, btnH);
-    lv_obj_set_width(screenOff, btnW);
-    lv_obj_set_pos(screenOff, btnW + 8, 0);
-    lv_obj_add_event_cb(screenOff, onSystemClicked, LV_EVENT_CLICKED, (void*)"screenoff");
+    lv_obj_t* reset = makeButton(scr, "Скинути сеанс",
+                                 &lv_font_ui_20, COL_DANGER, 32);
+    lv_obj_set_width(reset, SCREEN_W - 16);
+    lv_obj_set_pos(reset, 0, 182);
+    lv_obj_add_event_cb(reset, onSessionResetClicked, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t* sleep = makeButton(scr, "СОН", &lv_font_ui_20, COL_WARN, btnH);
-    lv_obj_set_width(sleep, btnW);
-    lv_obj_set_pos(sleep, 0, btnH + 8);
-    lv_obj_add_event_cb(sleep, onSleepClicked, LV_EVENT_CLICKED, nullptr);
+    s_screen[SCR_SESSION] = scr;
+}
 
-    lv_obj_t* shutdown = makeButton(scr, "ВИМКНУТИ", &lv_font_ui_20, COL_DANGER, btnH);
-    lv_obj_set_width(shutdown, btnW);
-    lv_obj_set_pos(shutdown, btnW + 8, btnH + 8);
-    lv_obj_add_event_cb(shutdown, onShutdownClicked, LV_EVENT_CLICKED, nullptr);
+static void onFullscreenBack(lv_event_t* e)
+{
+    (void)e;
+    s_fullscreenChartMode = false;
+    lv_scr_load(s_root);
+    activateTab(SCR_SESSION, false);
+}
 
-    lv_obj_t* brightPanel = lv_obj_create(scr);
-    lv_obj_set_size(brightPanel, SCREEN_W - 16, 54);
-    lv_obj_set_pos(brightPanel, 0, (btnH + 8) * 2 + 6);
-    stylePanel(brightPanel);
-    lv_obj_set_style_pad_all(brightPanel, 4, 0);
+static void openFullscreenChart(bool cpu)
+{
+    s_fullscreenChartCpu = cpu;
+    s_fullscreenChartMode = true;
 
-    s_brightLabel = makeLabel(brightPanel, &lv_font_ui_20, COL_TEXT);
-    lv_label_set_text(s_brightLabel, "50%");
-    lv_obj_set_pos(s_brightLabel, 0, 4);
+    if (s_fullscreenChartScreen == nullptr)
+    {
+        s_fullscreenChartScreen = lv_obj_create(nullptr);
+        lv_obj_set_size(s_fullscreenChartScreen, SCREEN_W, SCREEN_H);
+        lv_obj_set_style_bg_color(s_fullscreenChartScreen,
+                                  lv_color_hex(COL_BG), 0);
+        lv_obj_set_style_bg_opa(s_fullscreenChartScreen, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_fullscreenChartScreen, 0, 0);
+        lv_obj_set_style_pad_all(s_fullscreenChartScreen, 0, 0);
+        lv_obj_clear_flag(s_fullscreenChartScreen, LV_OBJ_FLAG_SCROLLABLE);
 
-    s_brightSlider = makeSlider(brightPanel, SCREEN_W - 16 - 8 - 80);
-    lv_obj_set_pos(s_brightSlider, 72, 6);
-    lv_slider_set_value(s_brightSlider, 50, LV_ANIM_OFF);
-    lv_obj_add_event_cb(s_brightSlider, onBrightness, LV_EVENT_PRESSED, nullptr);
-    lv_obj_add_event_cb(s_brightSlider, onBrightness, LV_EVENT_VALUE_CHANGED, nullptr);
-    lv_obj_add_event_cb(s_brightSlider, onBrightness, LV_EVENT_RELEASED, nullptr);
-    lv_obj_add_event_cb(s_brightSlider, onBrightness, LV_EVENT_PRESS_LOST, nullptr);
+        lv_obj_t* back = makeButton(s_fullscreenChartScreen, "< Назад",
+                                    &lv_font_ui_20, COL_PANEL, 28);
+        lv_obj_set_width(back, 112);
+        lv_obj_set_pos(back, 4, 4);
+        lv_obj_add_event_cb(back, onFullscreenBack, LV_EVENT_CLICKED, nullptr);
 
-    // Лічильники обміну: раніше жили у статус-барі, тепер тут.
-    s_systemCounters = makeLabel(scr, &lv_font_ui_14, COL_TEXT_DIM);
-    lv_label_set_text(s_systemCounters, "tx 0 / rx 0");
-    lv_obj_set_pos(s_systemCounters, 0, (btnH + 8) * 2 + 66);
+        s_fullscreenChartTitle = makeLabel(s_fullscreenChartScreen,
+                                           &lv_font_ui_20, COL_TEXT);
+        lv_obj_set_width(s_fullscreenChartTitle, SCREEN_W - 124);
+        lv_obj_set_pos(s_fullscreenChartTitle, 124, 8);
 
-    s_screen[SCR_SYSTEM] = scr;
+        s_fullscreenChart = lv_chart_create(s_fullscreenChartScreen);
+        lv_obj_set_pos(s_fullscreenChart, 8, 36);
+        lv_obj_set_size(s_fullscreenChart, SCREEN_W - 16, SCREEN_H - 44);
+        lv_chart_set_type(s_fullscreenChart, LV_CHART_TYPE_LINE);
+        lv_chart_set_point_count(s_fullscreenChart, 80);
+        lv_chart_set_range(s_fullscreenChart, LV_CHART_AXIS_PRIMARY_Y, 30, 100);
+        lv_chart_set_div_line_count(s_fullscreenChart, 5, 8);
+        lv_obj_set_style_bg_color(s_fullscreenChart,
+                                  lv_color_hex(COL_PANEL), 0);
+        lv_obj_set_style_border_width(s_fullscreenChart, 0, 0);
+        lv_obj_set_style_line_width(s_fullscreenChart, 2, LV_PART_ITEMS);
+
+        s_fullscreenChartSeries = lv_chart_add_series(
+            s_fullscreenChart, lv_color_hex(COL_TEMP_OK),
+            LV_CHART_AXIS_PRIMARY_Y);
+    }
+
+    lv_scr_load(s_fullscreenChartScreen);
+    refreshFullscreenChart();
+}
+
+static void refreshFullscreenChart()
+{
+    if (s_fullscreenChart == nullptr ||
+        s_fullscreenChartSeries == nullptr)
+    {
+        return;
+    }
+
+    g_state.snapshot(&s_snap);
+    const TelemetryView& t = s_snap.tele;
+    char title[96];
+    int current = s_fullscreenChartCpu ? t.cpuTemp : t.gpuTemp;
+    int maximum = s_fullscreenChartCpu ? t.maxCpuTemp : t.maxGpuTemp;
+
+    snprintf(title, sizeof(title), "%s: %d°C (Max %d°C)",
+             s_fullscreenChartCpu ? "CPU" : "GPU",
+             current > 0 ? current : 0,
+             maximum > 0 ? maximum : 0);
+    setLabelIfChanged(s_fullscreenChartTitle, title);
+
+    lv_chart_set_all_value(s_fullscreenChart,
+                           s_fullscreenChartSeries,
+                           LV_CHART_POINT_NONE);
+
+    uint8_t count = s_fullscreenChartCpu
+        ? s_snap.cpuTempHistoryCount
+        : s_snap.gpuTempHistoryCount;
+    if (count > 80)
+    {
+        count = 80;
+    }
+
+    for (uint8_t i = 0; i < count; i++)
+    {
+        int value = s_fullscreenChartCpu
+            ? s_snap.cpuTempHistory[i]
+            : s_snap.gpuTempHistory[i];
+
+        // Абсолютний індекс, а не set_next_value: інакше після
+        // set_all_value покажчик зсуву «пливе» і лінія зʼїжджає.
+        lv_chart_set_value_by_id(s_fullscreenChart,
+                                 s_fullscreenChartSeries,
+                                 i,
+                                 value > 0 ? value : LV_CHART_POINT_NONE);
+    }
+    lv_chart_set_x_start_point(s_fullscreenChart,
+                               s_fullscreenChartSeries,
+                               0);
+    lv_chart_refresh(s_fullscreenChart);
 }
 
 static void buildOfflineOverlay()
@@ -1075,24 +799,11 @@ static void refreshStatus()
         {
             setLabelIfChanged(s_statusPc, "PC OFFLINE");
             lv_obj_set_style_text_color(s_statusPc, lv_color_hex(COL_DANGER), 0);
-
-            // Модальне вікно сну/вимкнення не має лишатися поверх
-            // оверлею втрати зв'язку.
-            closeConfirm();
         }
     }
 
     // Годинник: час із ПК, між пакетами tele хвилини рахуються локально.
     refreshClock();
-
-    // Лічильники обміну — унизу вкладки «Система».
-    if (s_systemCounters != nullptr)
-    {
-        char link[48];
-        snprintf(link, sizeof(link), "tx %lu / rx %lu",
-                 (unsigned long)g_link.txCount(), (unsigned long)g_link.rxCount());
-        setLabelIfChanged(s_systemCounters, link);
-    }
 
     if (s_snap.pcOnline)
     {
@@ -1217,152 +928,74 @@ static void refreshDashboard()
     }
 }
 
-static void refreshAudio()
+static void refreshTests()
 {
-    if (!s_snap.audio.valid)
-    {
-        return;
-    }
+    const char* status = s_snap.tele.stress;
+    bool active = s_snap.tele.valid && s_snap.tele.stressActive &&
+                  s_snap.pcOnline;
 
-    // Не рухаємо повзунок, поки користувач тягне його пальцем.
-    if (!g_link.echoSuppressed())
+    const char* targets[5] = { "CPU", "GPU", "RAM", "ALL", "STOP" };
+    for (int i = 0; i < 5; i++)
     {
-        s_syncing = true;
-        lv_slider_set_value(s_masterSlider, s_snap.audio.volume, LV_ANIM_OFF);
-        char text[16];
-        snprintf(text, sizeof(text), "%d%%", s_snap.audio.volume);
-        lv_label_set_text(s_masterLabel, text);
-        s_syncing = false;
-    }
-
-    setCheckedStateIfChanged(s_muteBtn, s_snap.audio.muted);
-    setCheckedStateIfChanged(s_micBtn, s_snap.audio.micMuted);
-
-    for (int i = 0; i < MAX_APPS; ++i)
-    {
-        if (i < s_snap.appCount)
+        bool selected = false;
+        if (active)
         {
-            lv_obj_clear_flag(s_appRows[i], LV_OBJ_FLAG_HIDDEN);
-
-            char name[NAME_LEN + 1];
-            copyUtf8(name, sizeof(name), s_snap.apps[i].name);
-            setLabelIfChanged(s_appName[i], name);
-            copyUtf8(s_appRowName[i], sizeof(s_appRowName[i]), name);
-
-            if (!g_link.echoSuppressed())
+            if (i == 3)
             {
-                s_syncing = true;
-                lv_slider_set_value(s_appSlider[i], s_snap.apps[i].volume, LV_ANIM_OFF);
-                s_syncing = false;
+                selected = strstr(status, "CPU") != nullptr &&
+                           strstr(status, "GPU") != nullptr &&
+                           strstr(status, "RAM") != nullptr;
             }
-
-            setCheckedStateIfChanged(s_appMute[i], s_snap.apps[i].muted);
+            else if (i < 3)
+            {
+                selected = strstr(status, targets[i]) != nullptr;
+            }
         }
-        else
+
+        uint32_t color = selected ? COL_ACCENT :
+                         (i == 3 ? COL_WARN : (i == 4 ? COL_DANGER : COL_PANEL));
+        if (s_stressButtons[i] != nullptr)
         {
-            lv_obj_add_flag(s_appRows[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_color(s_stressButtons[i],
+                                      lv_color_hex(color), 0);
         }
     }
+}
 
-    if (s_snap.appCount == 0)
+static void refreshSession()
+{
+    if (!s_snap.tele.valid)
     {
-        lv_obj_clear_flag(s_appEmptyLabel, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    const TelemetryView& t = s_snap.tele;
+    char text[64];
+
+    int seconds = t.sessionSec > 0 ? t.sessionSec : 0;
+    int hours = seconds / 3600;
+    int minutes = (seconds / 60) % 60;
+    int secs = seconds % 60;
+    if (hours > 0)
+    {
+        snprintf(text, sizeof(text), "Час: %02d:%02d:%02d",
+                 hours, minutes, secs);
     }
     else
     {
-        lv_obj_add_flag(s_appEmptyLabel, LV_OBJ_FLAG_HIDDEN);
+        snprintf(text, sizeof(text), "Час: %02d:%02d", minutes, secs);
     }
-}
+    setLabelIfChanged(s_sessionTime, text);
 
-// Обкладинка: показуємо лише повністю прийняте зображення з тим самим
-// номером, що прийшов у media. Недописана обкладинка не потрапляє на екран.
-static void refreshAlbumArt()
-{
-    if (s_mediaArt == nullptr || s_artPixels == nullptr)
-    {
-        return;
-    }
+    snprintf(text, sizeof(text), "Max CPU: %d°C", t.maxCpuTemp);
+    setLabelIfChanged(s_sessionMaxCpu, text);
 
-    int artId = s_snap.media.artId;
+    snprintf(text, sizeof(text), "Max GPU: %d°C", t.maxGpuTemp);
+    setLabelIfChanged(s_sessionMaxGpu, text);
 
-    if (artId <= 0 && s_artShown != 0)
-    {
-        // ПК явно повідомив, що обкладинки немає: ховаємо зображення.
-        lv_obj_add_flag(s_mediaArt, LV_OBJ_FLAG_HIDDEN);
-        s_artShown = 0;
-        return;
-    }
-
-    // Новий трек уже прийшов, а обкладинка ще вантажиться: попередню
-    // картинку не прибираємо, інакше екран блимає порожнім квадратом.
-    if (artId <= 0 || s_snap.artReady != artId)
-    {
-        return;
-    }
-
-    if (s_artShown == artId)
-    {
-        return;
-    }
-
-    if (!g_state.copyArtPixels(artId, s_artPixels, ART_RAW_BYTES))
-    {
-        return;
-    }
-
-    s_artDsc.header.cf = LV_IMG_CF_TRUE_COLOR;
-    s_artDsc.header.always_zero = 0;
-    s_artDsc.header.reserved = 0;
-    s_artDsc.header.w = ART_SIZE;
-    s_artDsc.header.h = ART_SIZE;
-    s_artDsc.data_size = (uint32_t)ART_RAW_BYTES;
-    s_artDsc.data = s_artPixels;
-
-    lv_img_set_src(s_mediaArt, &s_artDsc);
-    lv_obj_clear_flag(s_mediaArt, LV_OBJ_FLAG_HIDDEN);
-
-    s_artShown = artId;
-}
-
-static void refreshMedia()
-{
-    if (!s_snap.media.valid)
-    {
-        return;
-    }
-
-    // setLabelIfChanged, а не lv_label_set_text: інакше кожні 120 мс
-    // скидається анімація LV_LABEL_LONG_SCROLL_CIRCULAR і генерується
-    // зайвий трафік по SPI.
-    setLabelIfChanged(s_mediaTitle, s_snap.media.title[0] != '\0'
-                                        ? s_snap.media.title
-                                        : "Немає треку");
-    setLabelIfChanged(s_mediaArtist, s_snap.media.artist);
-
-    refreshAlbumArt();
-
-    if (s_snap.media.playing)
-    {
-        setLabelIfChanged(s_mediaState, "ГРАЄ");
-        lv_obj_set_style_text_color(s_mediaState, lv_color_hex(COL_OK), 0);
-        setLabelIfChanged(s_mediaToggleLabel, "ПАУЗА");
-    }
-    else
-    {
-        setLabelIfChanged(s_mediaState, "ПАУЗА");
-        lv_obj_set_style_text_color(s_mediaState, lv_color_hex(COL_TEXT_DIM), 0);
-        setLabelIfChanged(s_mediaToggleLabel, "ПУСК");
-    }
-}
-
-static void refreshAll()
-{
-    s_syncing = true;
-    refreshStatus();
-    refreshDashboard();
-    refreshAudio();
-    refreshMedia();
-    s_syncing = false;
+    snprintf(text, sizeof(text), "Середня CPU: %.1f%%",
+             (double)t.avgCpuLoad);
+    setLabelIfChanged(s_sessionAvgCpu, text);
 }
 
 // ---------- LVGL ----------
@@ -1483,9 +1116,8 @@ static void buildRoot()
     buildTabs();
 
     buildDashboard();
-    buildAudio();
-    buildMedia();
-    buildSystem();
+    buildTests();
+    buildSession();
 
     for (int i = 1; i < SCR_COUNT; ++i)
     {
@@ -1508,17 +1140,6 @@ void begin()
         return;
     }
 
-    // Пікселі обкладинки - у PSRAM: 12.8 КБ у внутрішній RAM зайві,
-    // а LVGL малює з цього буфера напряму, без копіювання.
-    s_artPixels = (uint8_t*)heap_caps_malloc(ART_RAW_BYTES, MALLOC_CAP_SPIRAM);
-    if (s_artPixels == nullptr)
-    {
-        logLn("[UI] НЕ ВДАЛОСЬ виділити буфер обкладинки в PSRAM");
-    }
-    else
-    {
-        memset(s_artPixels, 0, ART_RAW_BYTES);
-    }
 
     buildRoot();
     s_lastRefresh = millis();
@@ -1556,23 +1177,30 @@ void tick()
         s_lastRefresh = now;
         g_state.snapshot(&s_snap);
 
-        // Оновлюємо лише те, що зараз видно: зайві перемальовки
-        // на 40 МГц SPI помітно знижують плавність.
-        refreshStatus();
-
-        switch (s_active)
+        if (s_fullscreenChartMode)
         {
-        case SCR_DASHBOARD:
-            refreshDashboard();
-            break;
-        case SCR_AUDIO:
-            refreshAudio();
-            break;
-        case SCR_MEDIA:
-            refreshMedia();
-            break;
-        default:
-            break;
+            refreshFullscreenChart();
+        }
+        else
+        {
+            // Оновлюємо лише те, що зараз видно: зайві перемальовки
+            // на 40 МГц SPI помітно знижують плавність.
+            refreshStatus();
+
+            switch (s_active)
+            {
+            case SCR_MONITOR:
+                refreshDashboard();
+                break;
+            case SCR_TESTS:
+                refreshTests();
+                break;
+            case SCR_SESSION:
+                refreshSession();
+                break;
+            default:
+                break;
+            }
         }
     }
 }

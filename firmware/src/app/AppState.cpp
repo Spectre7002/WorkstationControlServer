@@ -7,6 +7,20 @@
 #include "AppSerial.hpp"
 
 static constexpr uint32_t PC_OFFLINE_MS = 3000;
+static constexpr uint8_t TELEMETRY_HISTORY_LEN = 80;
+
+// ПК надсилає "tele" і "stress" окремими пакетами, а на вкладці "all" -
+// обидва. Щоб графік не прокручувався вдвічі швидше, історію додаємо
+// не частіше ніж раз на секунду.
+static constexpr uint32_t TELEMETRY_HISTORY_MIN_MS = 900;
+
+// Статичні кільцеві буфери живуть поза heap і не виділяються на кожен замір.
+static uint8_t cpu_temp_history[TELEMETRY_HISTORY_LEN] = { 0 };
+static uint8_t gpu_temp_history[TELEMETRY_HISTORY_LEN] = { 0 };
+static uint8_t telemetry_history_count = 0;
+static uint8_t telemetry_history_index = 0;
+static uint32_t telemetry_history_last_ms = 0;
+static bool telemetry_history_has_sample = false;
 
 void copyUtf8(char* dst, size_t dstSize, const char* src)
 {
@@ -103,8 +117,44 @@ void AppState::setTelemetry(const TelemetryView& view)
     // Номер оновлення живе в стані, а не в пакеті: серіалізатор ПК
     // надсилає той самий набір полів, тому інкремент робимо тут.
     uint32_t nextSeq = _data.tele.seq + 1;
+
+    // ПК скинув сеанс: session_sec у пакеті stress починається з нуля.
+    // Пакети tele не містять поля stress і не мають впливати на історію.
+    bool sessionPacket = view.stress[0] != '\0';
+    bool sessionRestarted = sessionPacket &&
+                            _data.tele.sessionSec > 0 &&
+                            view.sessionSec < _data.tele.sessionSec;
+
     _data.tele = view;
     _data.tele.seq = nextSeq;
+
+    if (sessionRestarted)
+    {
+        telemetry_history_count = 0;
+        telemetry_history_index = 0;
+        telemetry_history_has_sample = false;
+    }
+
+    // Один замір на секунду: пакети tele і stress можуть прийти майже
+    // одночасно, а кільцевий буфер має лишатися 80-секундним вікном.
+    uint32_t now = millis();
+    if (!telemetry_history_has_sample ||
+        (uint32_t)(now - telemetry_history_last_ms) >= TELEMETRY_HISTORY_MIN_MS)
+    {
+        cpu_temp_history[telemetry_history_index] =
+            view.cpuTemp > 0 ? (uint8_t)min(view.cpuTemp, 255) : 0;
+        gpu_temp_history[telemetry_history_index] =
+            view.gpuTemp > 0 ? (uint8_t)min(view.gpuTemp, 255) : 0;
+
+        telemetry_history_last_ms = now;
+        telemetry_history_has_sample = true;
+        telemetry_history_index =
+            (telemetry_history_index + 1) % TELEMETRY_HISTORY_LEN;
+        if (telemetry_history_count < TELEMETRY_HISTORY_LEN)
+        {
+            telemetry_history_count++;
+        }
+    }
     unlock();
 }
 
@@ -345,6 +395,31 @@ void AppState::snapshot(AppSnapshot* out)
     *out = _data;
     bool online = _everRx && ((millis() - _lastRxMs) <= PC_OFFLINE_MS);
     out->pcOnline = online;
+    if (!online)
+    {
+        out->tele.stressActive = false;
+        out->tele.stress[0] = '\0';
+    }
+
+    if (telemetry_history_count == 0)
+    {
+        out->cpuTempHistoryCount = 0;
+        out->gpuTempHistoryCount = 0;
+    }
+    else
+    {
+        uint8_t start = telemetry_history_count < TELEMETRY_HISTORY_LEN
+            ? 0
+            : telemetry_history_index;
+        for (uint8_t i = 0; i < telemetry_history_count; i++)
+        {
+            uint8_t position = (start + i) % TELEMETRY_HISTORY_LEN;
+            out->cpuTempHistory[i] = cpu_temp_history[position];
+            out->gpuTempHistory[i] = gpu_temp_history[position];
+        }
+        out->cpuTempHistoryCount = telemetry_history_count;
+        out->gpuTempHistoryCount = telemetry_history_count;
+    }
     unlock();
 }
 

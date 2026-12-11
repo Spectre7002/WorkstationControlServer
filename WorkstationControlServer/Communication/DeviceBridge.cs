@@ -27,6 +27,12 @@ namespace WorkstationControlServer.Communication
         private readonly SerialManager _serial;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly object _sync = new object();
+        private readonly object _stressSync = new object();
+
+        // Команди стрес-тестів виконуються послідовно у фоні: зупинка може
+        // тривати секунди (Join + GC), але порядок start/stop має зберігатися,
+        // інакше пізній start міг би оживити щойно зупинений тест.
+        private Task _stressChain = Task.CompletedTask;
 
         private string _appName = string.Empty;
         private string _ip = string.Empty;
@@ -103,6 +109,12 @@ namespace WorkstationControlServer.Communication
         private static bool IsProcessesPage(string page)
         {
             return page == "all" || page == "dashboard" || page == "system";
+        }
+
+        // Вкладки «Стрес» і «Сеанс» на ESP живляться пакетом t:"stress".
+        private static bool IsStressPage(string page)
+        {
+            return page == "all" || page == "stress" || page == "session";
         }
 
         private void Serial_ConnectionChanged(bool isConnected, string portName)
@@ -276,6 +288,55 @@ namespace WorkstationControlServer.Communication
                 case EspCommandType.System:
                     HandleSystem(command.Action);
                     break;
+
+                case EspCommandType.StressStart:
+                    EnqueueStressOperation(() => _core.StartStress(command.Action));
+                    break;
+
+                case EspCommandType.StressStop:
+                    EnqueueStressOperation(_core.StopStress);
+                    break;
+
+                case EspCommandType.SessionReset:
+                    _core.ResetSession();
+                    break;
+            }
+        }
+
+        // Виконує стрес-команди одну за одною у фоні, не блокуючи приймання
+        // Serial. Помилка не рве ланцюжок: наступна команда все одно виконається.
+        private void EnqueueStressOperation(Action operation)
+        {
+            lock (_stressSync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _stressChain = _stressChain.ContinueWith(
+                    _ =>
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        try
+                        {
+                            operation();
+                        }
+                        catch (Exception ex)
+                        {
+                            lock (_sync)
+                            {
+                                Send(Protocol.Error("stress: " + ex.Message), SendPriority.High);
+                            }
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.None,
+                    TaskScheduler.Default);
             }
         }
 
@@ -317,12 +378,28 @@ namespace WorkstationControlServer.Communication
         {
             lock (_sync)
             {
-                if (IsTelemetryPage(_core.ActivePage))
+                string page = _core.ActivePage;
+
+                // Годинник на платі бере час із ПК: у ESP немає RTC,
+                // а NTP піднімати заради HH:mm недоцільно.
+                string time = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
+
+                if (IsTelemetryPage(page))
                 {
-                    // Годинник на платі бере час із ПК: у ESP немає RTC,
-                    // а NTP піднімати заради HH:mm недоцільно.
-                    string time = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
                     Send(Protocol.Telemetry(data, time), SendPriority.Normal);
+                }
+
+                if (IsStressPage(page))
+                {
+                    string status = _core.Stress.GetActiveStatus();
+                    Send(
+                        Protocol.StressTelemetry(
+                            data,
+                            _core.Stats,
+                            status,
+                            _core.Stats.ElapsedSeconds,
+                            time),
+                        SendPriority.Normal);
                 }
             }
         }

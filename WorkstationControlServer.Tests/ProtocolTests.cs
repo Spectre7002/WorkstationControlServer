@@ -6,6 +6,7 @@ using WorkstationControlServer.Communication;
 using WorkstationControlServer.Models;
 using WorkstationControlServer.ProcessManagement;
 using WorkstationControlServer.Sensors;
+using WorkstationControlServer.Statistics;
 using Xunit;
 
 namespace WorkstationControlServer.Tests
@@ -29,6 +30,8 @@ namespace WorkstationControlServer.Tests
         [InlineData("audio")]
         [InlineData("media")]
         [InlineData("system")]
+        [InlineData("stress")]
+        [InlineData("session")]
         [InlineData("all")]
         [InlineData("none")]
         public void ParsesEveryValidPage(string page)
@@ -119,6 +122,105 @@ namespace WorkstationControlServer.Tests
         }
 
         [Theory]
+        [InlineData("cpu", "CPU")]
+        [InlineData("GPU", "GPU")]
+        [InlineData(" ram ", "RAM")]
+        [InlineData("all", "ALL")]
+        public void ParsesStressStartWithTarget(string target, string expected)
+        {
+            string line = "{\"cmd\":\"stress_start\",\"target\":\"" + target + "\"}";
+            Assert.True(Protocol.TryParseCommand(line, out EspCommand? command, out _));
+            Assert.NotNull(command);
+            Assert.Equal(EspCommandType.StressStart, command!.Type);
+            Assert.Equal(expected, command.Action);
+        }
+
+        [Fact]
+        public void ParsesStressStopAndSessionReset()
+        {
+            Assert.True(Protocol.TryParseCommand("{\"cmd\":\"stress_stop\"}", out EspCommand? stop, out _));
+            Assert.NotNull(stop);
+            Assert.Equal(EspCommandType.StressStop, stop!.Type);
+
+            Assert.True(Protocol.TryParseCommand("{\"cmd\":\"session_reset\"}", out EspCommand? reset, out _));
+            Assert.NotNull(reset);
+            Assert.Equal(EspCommandType.SessionReset, reset!.Type);
+        }
+
+        [Fact]
+        public void StressTelemetryCarriesSessionFields()
+        {
+            SessionStats stats = new SessionStats();
+            TelemetryData data = new TelemetryData
+            {
+                CpuLoad = 75,
+                CpuTemperature = 70,
+                CpuClock = 4200,
+                CpuPowerWatts = 65,
+                GpuLoad = 50,
+                GpuTemperature = 65,
+                GpuClock = 1800,
+                GpuPowerWatts = -1,
+                GpuTempIsEstimated = true,
+                RamUsedGB = 12.34,
+                RamTotalGB = 32.0,
+                RamUsagePercent = 39,
+                RamSpeedMts = 6400
+            };
+
+            stats.Update(data);
+            stats.Update(new TelemetryData
+            {
+                CpuLoad = 45,
+                CpuTemperature = 88,
+                GpuLoad = 30,
+                GpuTemperature = 79,
+                RamUsedGB = 10.0,
+                RamTotalGB = 32.0
+            });
+
+            string line = Protocol.StressTelemetry(data, stats, "CPU+GPU", 95, "12:34");
+            AssertValidLine(line);
+
+            using JsonDocument document = JsonDocument.Parse(line);
+            JsonElement root = document.RootElement;
+            Assert.Equal("stress", root.GetProperty("t").GetString());
+            Assert.Equal("12:34", root.GetProperty("time").GetString());
+            Assert.Equal(75, root.GetProperty("cpu_load").GetInt32());
+            Assert.Equal(70, root.GetProperty("cpu_temp").GetInt32());
+            Assert.Equal(4200, root.GetProperty("cpu_clk").GetInt32());
+            Assert.Equal(65, root.GetProperty("cpu_p").GetInt32());
+            Assert.Equal(50, root.GetProperty("gpu_load").GetInt32());
+            Assert.Equal(65, root.GetProperty("gpu_temp").GetInt32());
+            Assert.Equal(1800, root.GetProperty("gpu_clk").GetInt32());
+            Assert.Equal(1, root.GetProperty("gpu_est").GetInt32());
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("gpu_p").ValueKind);
+            Assert.Equal(12.3, root.GetProperty("ram_used").GetDouble(), 1);
+            Assert.Equal(32.0, root.GetProperty("ram_total").GetDouble(), 1);
+            Assert.Equal(39, root.GetProperty("ram_pct").GetInt32());
+            Assert.Equal(6400, root.GetProperty("ram_mts").GetInt32());
+            Assert.Equal(1, root.GetProperty("stress_active").GetInt32());
+            Assert.Equal("CPU+GPU", root.GetProperty("stress").GetString());
+            Assert.Equal(95, root.GetProperty("session_sec").GetInt32());
+            Assert.Equal(88, root.GetProperty("max_cpu_temp").GetInt32());
+            Assert.Equal(79, root.GetProperty("max_gpu_temp").GetInt32());
+            Assert.Equal(60.0, root.GetProperty("avg_cpu_load").GetDouble(), 1);
+        }
+
+        [Fact]
+        public void StressTelemetryMarksInactiveSession()
+        {
+            SessionStats stats = new SessionStats();
+            string line = Protocol.StressTelemetry(new TelemetryData(), stats, "NONE", 0);
+
+            using JsonDocument document = JsonDocument.Parse(line);
+            JsonElement root = document.RootElement;
+            Assert.Equal(0, root.GetProperty("stress_active").GetInt32());
+            Assert.Equal("NONE", root.GetProperty("stress").GetString());
+            Assert.Equal(0, root.GetProperty("session_sec").GetInt32());
+        }
+
+        [Theory]
         [InlineData("{\"c\":\"vol\",\"v\":101}", "bad volume")]
         [InlineData("{\"c\":\"vol\",\"v\":-1}", "bad volume")]
         [InlineData("{\"c\":\"vol\",\"v\":50.5}", "bad volume")]
@@ -132,6 +234,9 @@ namespace WorkstationControlServer.Tests
         [InlineData("{\"c\":\"media\",\"a\":\"stop\"}", "bad media action")]
         [InlineData("{\"c\":\"bright\",\"v\":101}", "bad brightness")]
         [InlineData("{\"c\":\"sys\",\"a\":\"reboot\"}", "bad system action")]
+        [InlineData("{\"cmd\":\"stress_start\"}", "missing target")]
+        [InlineData("{\"cmd\":\"stress_start\",\"target\":\"disk\"}", "bad stress target")]
+        [InlineData("{\"cmd\":\"wat\"}", "unknown command")]
         [InlineData("{\"c\":\"wat\"}", "unknown command")]
         [InlineData("{\"x\":1}", "missing c")]
         [InlineData("not json", "bad json")]

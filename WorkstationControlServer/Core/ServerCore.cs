@@ -6,6 +6,8 @@ using WorkstationControlServer.Audio;
 using WorkstationControlServer.Models;
 using WorkstationControlServer.ProcessManagement;
 using WorkstationControlServer.Sensors;
+using WorkstationControlServer.Statistics;
+using WorkstationControlServer.StressTest;
 using WorkstationControlServer.SystemActions;
 
 namespace WorkstationControlServer.Core
@@ -40,11 +42,13 @@ namespace WorkstationControlServer.Core
 
         private static readonly HashSet<string> ValidPages = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "dashboard", "audio", "media", "system", "all", "none"
+            "dashboard", "audio", "media", "system", "stress", "session", "all", "none"
         };
 
         private readonly Settings _settings;
         private readonly TelemetryService _telemetry;
+        private readonly SessionStats _sessionStats = new SessionStats();
+        private readonly StressManager _stressManager = new StressManager();
         private readonly AudioController _audio;
         private readonly NetworkMonitor _network;
         private readonly TrafficMonitor _traffic;
@@ -87,6 +91,18 @@ namespace WorkstationControlServer.Core
         public Settings Config
         {
             get { return _settings; }
+        }
+
+        /// <summary>Статистика поточного сеансу (піки, середні, історія).</summary>
+        public SessionStats Stats
+        {
+            get { return _sessionStats; }
+        }
+
+        /// <summary>Керування стрес-тестами CPU/GPU/RAM.</summary>
+        public StressManager Stress
+        {
+            get { return _stressManager; }
         }
 
         public string ActivePage
@@ -149,6 +165,13 @@ namespace WorkstationControlServer.Core
             return page == "all" || page == "dashboard";
         }
 
+        // Вкладки «Стрес» і «Сеанс» теж потребують свіжої телеметрії:
+        // перша показує поточні навантаження, друга — піки та час сеансу.
+        private static bool IsStressPage(string page)
+        {
+            return page == "all" || page == "stress" || page == "session";
+        }
+
         private static bool IsAudioPage(string page)
         {
             return page == "all" || page == "audio";
@@ -182,14 +205,21 @@ namespace WorkstationControlServer.Core
         {
             string page = _activePage;
             bool telemetry = IsTelemetryPage(page);
+            bool stressPage = IsStressPage(page);
 
             // Traffic і Network опитуються лише тоді, коли потрібні:
             // відкрита вкладка телеметрії на платі АБО видиме вікно ПК.
             bool needNetwork = telemetry || !_uiHidden;
 
-            if (telemetry)
+            // Статистику сеансу збираємо, поки відкрита телеметрія/стрес
+            // або поки виконується тест: інакше перехід на іншу вкладку
+            // загубив би піки температур посеред сеансу.
+            bool stressActive = _stressManager.GetActiveStatus() != StressManager.StatusNone;
+            if (telemetry || stressPage || stressActive)
             {
-                TelemetryUpdated?.Invoke(_telemetry.GetCurrentTelemetry());
+                TelemetryData data = _telemetry.GetCurrentTelemetry();
+                _sessionStats.Update(data);
+                TelemetryUpdated?.Invoke(data);
             }
 
             if (needNetwork)
@@ -423,6 +453,29 @@ namespace WorkstationControlServer.Core
             return _brightnessController.GetBrightness();
         }
 
+        /// <summary>Запускає стрес-тест: "CPU", "GPU", "RAM" або "ALL".</summary>
+        public void StartStress(string target)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _stressManager.StartTest(target);
+        }
+
+        /// <summary>Зупиняє всі активні стрес-тести.</summary>
+        public void StopStress()
+        {
+            _stressManager.StopAll();
+        }
+
+        /// <summary>Починає новий сеанс статистики.</summary>
+        public void ResetSession()
+        {
+            _sessionStats.Reset();
+        }
+
         private void RunOnUi(Action action)
         {
             if (_disposed)
@@ -460,6 +513,7 @@ namespace WorkstationControlServer.Core
 
             _network.Dispose();
             _telemetry.Stop();
+            _stressManager.Dispose();
             _audio.Dispose();
 
             if (_trackMonitor != null)

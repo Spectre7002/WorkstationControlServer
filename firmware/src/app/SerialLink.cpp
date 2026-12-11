@@ -282,6 +282,50 @@ void SerialLink::handleLine(const char* line)
         return;
     }
 
+    if (strcmp(type, "stress") == 0)
+    {
+        // Пакет "stress" замінює "tele" на вкладках тестів і сеансу,
+        // тому містить повний набір полів телеметрії. Інакше частоти,
+        // потужність, RAM % і годинник обнулялися б на цих вкладках.
+        TelemetryView view;
+
+        view.cpuTemp = doc["cpu_temp"] | 0;
+        view.cpuLoad = doc["cpu_load"] | 0;
+        view.cpuClk = doc["cpu_clk"] | 0;
+
+        JsonVariant cpuPower = doc["cpu_p"];
+        view.cpuPower = cpuPower.is<int>() ? cpuPower.as<int>() : -1;
+
+        view.gpuTemp = doc["gpu_temp"] | 0;
+        view.gpuLoad = doc["gpu_load"] | 0;
+        view.gpuClk = doc["gpu_clk"] | 0;
+        view.gpuEstimated = (doc["gpu_est"] | 0) != 0;
+
+        JsonVariant gpuPower = doc["gpu_p"];
+        view.gpuPower = gpuPower.is<int>() ? gpuPower.as<int>() : -1;
+
+        view.ramPct = doc["ram_pct"] | 0;
+        view.ramUsed = doc["ram_used"] | 0.0f;
+        view.ramTotal = doc["ram_total"] | 0.0f;
+        view.ramMts = doc["ram_mts"] | 0;
+
+        view.stressActive = (doc["stress_active"] | 0) != 0;
+        view.sessionSec = doc["session_sec"] | 0;
+        view.maxCpuTemp = doc["max_cpu_temp"] | 0;
+        view.maxGpuTemp = doc["max_gpu_temp"] | 0;
+        view.avgCpuLoad = doc["avg_cpu_load"] | 0.0f;
+
+        copyUtf8(view.stress, sizeof(view.stress), doc["stress"] | "");
+        copyUtf8(view.time, sizeof(view.time), doc["time"] | "");
+        view.valid = true;
+
+        if (_state != nullptr)
+        {
+            _state->setTelemetry(view);
+        }
+        return;
+    }
+
     if (strcmp(type, "net") == 0)
     {
         NetworkView view;
@@ -554,6 +598,20 @@ void SerialLink::txLoop()
             case OUT_SYSTEM:
                 snprintf(buffer, sizeof(buffer), "{\"c\":\"sys\",\"a\":\"%s\"}", msg.action);
                 break;
+            case OUT_STRESS_START:
+            {
+                char safe[16];
+                escapeJson(safe, sizeof(safe), msg.action);
+                snprintf(buffer, sizeof(buffer),
+                         "{\"cmd\":\"stress_start\",\"target\":\"%s\"}", safe);
+                break;
+            }
+            case OUT_STRESS_STOP:
+                snprintf(buffer, sizeof(buffer), "{\"cmd\":\"stress_stop\"}");
+                break;
+            case OUT_SESSION_RESET:
+                snprintf(buffer, sizeof(buffer), "{\"cmd\":\"session_reset\"}");
+                break;
             default:
                 continue;
             }
@@ -619,15 +677,41 @@ void SerialLink::flushCoalesced()
 
     uint32_t now = millis();
 
-    // Увесь доступ до _pendingAppVol і _pendingBrightness — під одним
+    // Увесь доступ до відкладених команд — під одним
     // м'ютексом. Інакше sendAppVolume()/sendBrightness() (UI-ядро) могли
     // писати ті самі поля, поки ця функція їх читала й скидала.
     xSemaphoreTake(_pendMtx, portMAX_DELAY);
 
+    // Стан mute має пріоритет над накопиченими повзунками й не втрачається,
+    // якщо загальна черга була заповнена.
     // Гучність програм: одна черга на кожну програму, зберігається
     // останнє невідправлене значення.
     if (uxQueueSpacesAvailable(_queue) > 0)
     {
+        if (_pendingMute >= 0)
+        {
+            OutMsg msg;
+            msg.type = OUT_MUTE;
+            msg.flag = _pendingMute;
+
+            if (xQueueSend(_queue, &msg, 0) == pdTRUE)
+            {
+                _pendingMute = -1;
+            }
+        }
+
+        if (_pendingMicMute >= 0 && uxQueueSpacesAvailable(_queue) > 0)
+        {
+            OutMsg msg;
+            msg.type = OUT_MIC_MUTE;
+            msg.flag = _pendingMicMute;
+
+            if (xQueueSend(_queue, &msg, 0) == pdTRUE)
+            {
+                _pendingMicMute = -1;
+            }
+        }
+
         for (int i = 0; i < MAX_APPS; ++i)
         {
             if (_pendingAppVol[i].value < 0)
@@ -715,18 +799,28 @@ bool SerialLink::sendVolume(int volume)
 
 bool SerialLink::sendMute(bool muted)
 {
-    OutMsg msg;
-    msg.type = OUT_MUTE;
-    msg.flag = muted ? 1 : 0;
-    return enqueue(msg);
+    if (_pendMtx == nullptr)
+    {
+        return false;
+    }
+
+    xSemaphoreTake(_pendMtx, portMAX_DELAY);
+    _pendingMute = muted ? 1 : 0;
+    xSemaphoreGive(_pendMtx);
+    return true;
 }
 
 bool SerialLink::sendMicMute(bool muted)
 {
-    OutMsg msg;
-    msg.type = OUT_MIC_MUTE;
-    msg.flag = muted ? 1 : 0;
-    return enqueue(msg);
+    if (_pendMtx == nullptr)
+    {
+        return false;
+    }
+
+    xSemaphoreTake(_pendMtx, portMAX_DELAY);
+    _pendingMicMute = muted ? 1 : 0;
+    xSemaphoreGive(_pendMtx);
+    return true;
 }
 
 bool SerialLink::sendAppVolume(const char* name, int volume)
@@ -854,6 +948,41 @@ bool SerialLink::sendSystem(const char* action)
     OutMsg msg;
     msg.type = OUT_SYSTEM;
     copyUtf8(msg.action, sizeof(msg.action), action);
+    return enqueue(msg);
+}
+
+bool SerialLink::sendStressStart(const char* target)
+{
+    if (target == nullptr)
+    {
+        return false;
+    }
+
+    if (strcmp(target, "CPU") != 0 &&
+        strcmp(target, "GPU") != 0 &&
+        strcmp(target, "RAM") != 0 &&
+        strcmp(target, "ALL") != 0)
+    {
+        return false;
+    }
+
+    OutMsg msg;
+    msg.type = OUT_STRESS_START;
+    copyUtf8(msg.action, sizeof(msg.action), target);
+    return enqueue(msg);
+}
+
+bool SerialLink::sendStressStop()
+{
+    OutMsg msg;
+    msg.type = OUT_STRESS_STOP;
+    return enqueue(msg);
+}
+
+bool SerialLink::sendSessionReset()
+{
+    OutMsg msg;
+    msg.type = OUT_SESSION_RESET;
     return enqueue(msg);
 }
 
