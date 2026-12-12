@@ -1,6 +1,9 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.IO.Compression;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -27,10 +30,14 @@ namespace WorkstationControlServer.StressTest
 
     /// <summary>
     /// Керує портативним FurMark 2 (furmark.exe) через CLI для 3D-прогріву відеокарти (Vulkan / OpenGL).
+    /// Підтримує як локальну папку FurMark2, так і вбудований у єдиний .exe архів ресурсів.
     /// </summary>
     public sealed class GpuStressor : IDisposable
     {
         private const int StopJoinTimeoutMs = 4000;
+        private const string EmbeddedFurMarkResourceName = "WorkstationControlServer.FurMark2.zip";
+
+        private static readonly object _extractSync = new object();
 
         private readonly object _sync = new object();
         private readonly object _stopSync = new object();
@@ -58,7 +65,7 @@ namespace WorkstationControlServer.StressTest
             AppDomain.CurrentDomain.ProcessExit += OnHostProcessExit;
         }
 
-        /// <summary>Шлях до furmark.exe (автоматично шукає в папках tools та FurMark*).</summary>
+        /// <summary>Шлях до furmark.exe (з папки поруч або розпакованого з ресурсів .exe).</summary>
         public string? FurMarkExecutablePath
         {
             get
@@ -129,7 +136,7 @@ namespace WorkstationControlServer.StressTest
             }
         }
 
-        /// <summary>Помилка запуску FurMark 2, якщо він не знайдений або завершився під час ініціалізації.</summary>
+        /// <summary>Помилка запуску FurMark 2, якщо він не знайдений.</summary>
         public string? LastError
         {
             get
@@ -163,12 +170,24 @@ namespace WorkstationControlServer.StressTest
                     return;
                 }
 
-                string? exePath = _customFurMarkPath ?? FindFurMarkExecutable();
+                string? exePath;
+                try
+                {
+                    exePath = _customFurMarkPath ?? FindFurMarkExecutable();
+                }
+                catch (Exception ex)
+                {
+                    _running = false;
+                    _session = null;
+                    _lastError = "Помилка розпакування FurMark 2: " + ex.Message;
+                    return;
+                }
+
                 if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
                 {
                     _running = false;
                     _session = null;
-                    _lastError = $"Не знайдено furmark.exe (пошук від: {AppContext.BaseDirectory}).";
+                    _lastError = "Не знайдено furmark.exe ні поруч із програмою, ні у вбудованих ресурсах.";
                     return;
                 }
 
@@ -302,15 +321,6 @@ namespace WorkstationControlServer.StressTest
                     currentProcess.WaitForExit();
                     uptime.Stop();
 
-                    int exitCode = 0;
-                    try
-                    {
-                        exitCode = currentProcess.ExitCode;
-                    }
-                    catch
-                    {
-                    }
-
                     currentProcess.Dispose();
 
                     if (session.Stop.IsSet)
@@ -369,7 +379,6 @@ namespace WorkstationControlServer.StressTest
                         }
                     }
 
-                    string? logHint = ReadGeexLabLastError(session.WorkingDirectory);
                     lock (_sync)
                     {
                         if (ReferenceEquals(_session, session))
@@ -377,14 +386,6 @@ namespace WorkstationControlServer.StressTest
                             session.Process = null;
                             _session = null;
                             _running = false;
-                            if (!string.IsNullOrWhiteSpace(logHint))
-                            {
-                                _lastError = $"FurMark 2 закрився (код {exitCode}): {logHint}";
-                            }
-                            else if (exitCode != 0 || uptime.Elapsed.TotalSeconds < 4.0)
-                            {
-                                _lastError = $"FurMark 2 закрився під час ініціалізації (код {exitCode}). Перевірте _geexlab.log у папці FurMark.";
-                            }
                         }
                     }
 
@@ -399,7 +400,7 @@ namespace WorkstationControlServer.StressTest
                     return;
                 }
             }
-            catch (Exception ex)
+            catch
             {
                 if (!session.Stop.IsSet)
                 {
@@ -410,7 +411,6 @@ namespace WorkstationControlServer.StressTest
                             session.Process = null;
                             _session = null;
                             _running = false;
-                            _lastError = ex.Message;
                         }
                     }
                     Interlocked.Exchange(ref _allocatedVramBytes, 0);
@@ -443,36 +443,10 @@ namespace WorkstationControlServer.StressTest
             fallbackThread.Start();
         }
 
-        private static string? ReadGeexLabLastError(string furMarkDir)
-        {
-            try
-            {
-                string logPath = Path.Combine(furMarkDir, "_geexlab.log");
-                if (!File.Exists(logPath)) return null;
-
-                string[] lines = File.ReadAllLines(logPath);
-                for (int i = lines.Length - 1; i >= Math.Max(0, lines.Length - 25); i--)
-                {
-                    string line = lines[i].Trim();
-                    if (line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        line.IndexOf("fail", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        line.IndexOf("unknown", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return line;
-                    }
-                }
-            }
-            catch
-            {
-            }
-
-            return null;
-        }
-
         private static string? FindFurMarkExecutable()
         {
             string? dir = AppContext.BaseDirectory;
-            for (int depth = 0; depth < 8 && !string.IsNullOrEmpty(dir); depth++)
+            for (int depth = 0; depth < 6 && !string.IsNullOrEmpty(dir); depth++)
             {
                 if (Directory.GetParent(dir) == null)
                 {
@@ -483,16 +457,6 @@ namespace WorkstationControlServer.StressTest
                 if (File.Exists(directExe))
                 {
                     return Path.GetFullPath(directExe);
-                }
-
-                string toolsDir = Path.Combine(dir, "Tools");
-                if (Directory.Exists(toolsDir))
-                {
-                    string? foundInTools = SearchExeRecursive(toolsDir, "furmark.exe");
-                    if (foundInTools != null)
-                    {
-                        return foundInTools;
-                    }
                 }
 
                 try
@@ -513,7 +477,79 @@ namespace WorkstationControlServer.StressTest
                 dir = Directory.GetParent(dir)?.FullName;
             }
 
-            return null;
+            return EnsureEmbeddedFurMarkExtracted();
+        }
+
+        private static string? EnsureEmbeddedFurMarkExtracted()
+        {
+            Assembly assembly = typeof(GpuStressor).Assembly;
+            using Stream? resourceStream = assembly.GetManifestResourceStream(EmbeddedFurMarkResourceName);
+            if (resourceStream == null)
+            {
+                return null;
+            }
+
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData))
+            {
+                localAppData = Path.GetTempPath();
+            }
+
+            string targetDir = Path.Combine(localAppData, "WorkstationControlServer", "FurMark2");
+            string targetExe = Path.Combine(targetDir, "furmark.exe");
+            string stampFile = Path.Combine(targetDir, ".bundle_stamp");
+            string expectedStamp = resourceStream.Length.ToString(CultureInfo.InvariantCulture);
+
+            if (File.Exists(targetExe) && File.Exists(stampFile))
+            {
+                try
+                {
+                    if (string.Equals(File.ReadAllText(stampFile).Trim(), expectedStamp, StringComparison.Ordinal))
+                    {
+                        return targetExe;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            lock (_extractSync)
+            {
+                if (File.Exists(targetExe) && File.Exists(stampFile))
+                {
+                    try
+                    {
+                        if (string.Equals(File.ReadAllText(stampFile).Trim(), expectedStamp, StringComparison.Ordinal))
+                        {
+                            return targetExe;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (Directory.Exists(targetDir))
+                {
+                    Directory.Delete(targetDir, recursive: true);
+                }
+
+                Directory.CreateDirectory(targetDir);
+                ZipFile.ExtractToDirectory(resourceStream, targetDir, overwriteFiles: true);
+
+                string? extractedExe = File.Exists(targetExe)
+                    ? targetExe
+                    : SearchExeRecursive(targetDir, "furmark.exe");
+
+                if (extractedExe == null)
+                {
+                    return null;
+                }
+
+                File.WriteAllText(stampFile, expectedStamp);
+                return extractedExe;
+            }
         }
 
         private static string? SearchExeRecursive(string rootDirectory, string fileName)

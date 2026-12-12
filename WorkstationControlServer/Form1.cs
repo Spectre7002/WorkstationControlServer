@@ -1827,18 +1827,13 @@ namespace WorkstationControlServer
                     r.ErrorCount));
             }
 
-            string? error = _core.Stress.Gpu.LastError ?? _core.Stress.Ram.LastError ?? _core.Stress.Cpu.LastError;
-            bool hasAnyError = _core.Stress.Ram.ErrorCount > 0 || !string.IsNullOrWhiteSpace(error);
+            bool hasRamErrors = ram && _core.Stress.Ram.ErrorCount > 0;
 
-            _lblStressLiveInfo.ForeColor = hasAnyError ? DangerRed : (parts.Count > 0 ? TextPrimary : TextSecondary);
+            _lblStressLiveInfo.ForeColor = hasRamErrors ? DangerRed : (parts.Count > 0 ? TextPrimary : TextSecondary);
 
             if (parts.Count > 0)
             {
                 _lblStressLiveInfo.Text = string.Join("  |  ", parts);
-            }
-            else if (!string.IsNullOrWhiteSpace(error))
-            {
-                _lblStressLiveInfo.Text = error;
             }
             else
             {

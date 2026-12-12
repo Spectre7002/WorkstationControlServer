@@ -30,6 +30,13 @@
 		<EmbeddedResource Include="PawnIO\PawnIO_setup.exe" />
 	</ItemGroup>
 
+	<Target Name="EmbedFurMarkArchive" BeforeTargets="AssignTargetPaths;PrepareResourceNames" Condition="Exists('FurMark2\furmark.exe')">
+		<ZipDirectory SourceDirectory="FurMark2" DestinationFile="$(IntermediateOutputPath)FurMark2.zip" Overwrite="true" />
+		<ItemGroup>
+			<EmbeddedResource Include="$(IntermediateOutputPath)FurMark2.zip" LogicalName="WorkstationControlServer.FurMark2.zip" />
+		</ItemGroup>
+	</Target>
+
 	<ItemGroup>
 		<PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
 		<PackageReference Include="System.IO.Ports" Version="10.0.11" />
