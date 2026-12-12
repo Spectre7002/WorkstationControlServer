@@ -450,7 +450,7 @@ namespace WorkstationControlServer
                 Margin = new Padding(0)
             };
             topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150F));
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 230F));
             topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22F));
             topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
@@ -1294,7 +1294,7 @@ namespace WorkstationControlServer
                 RowCount = 3
             };
             stressWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            stressWrapper.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
+            stressWrapper.RowStyles.Add(new RowStyle(SizeType.Absolute, 100F));
             stressWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             stressCard.Controls.Add(stressWrapper);
 
@@ -1304,37 +1304,43 @@ namespace WorkstationControlServer
             TableLayoutPanel stressButtons = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                ColumnCount = 5,
-                RowCount = 1,
+                ColumnCount = 6,
+                RowCount = 2,
                 Margin = new Padding(0)
             };
-            for (int i = 0; i < 5; i++)
+            for (int i = 0; i < 6; i++)
             {
-                stressButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20F));
+                stressButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.67F));
             }
-            stressButtons.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            stressButtons.RowStyles.Add(new RowStyle(SizeType.Absolute, 50F));
+            stressButtons.RowStyles.Add(new RowStyle(SizeType.Absolute, 50F));
 
             _btnStressCpu = CreateStressButton("Тест CPU", Color.MediumSeaGreen);
             _btnStressCpu.Click += BtnStressCpu_Click;
             stressButtons.Controls.Add(_btnStressCpu, 0, 0);
+            stressButtons.SetColumnSpan(_btnStressCpu, 2);
 
             _btnStressGpu = CreateStressButton("Тест GPU", Color.MediumSeaGreen);
             _btnStressGpu.Click += BtnStressGpu_Click;
-            stressButtons.Controls.Add(_btnStressGpu, 1, 0);
+            stressButtons.Controls.Add(_btnStressGpu, 2, 0);
+            stressButtons.SetColumnSpan(_btnStressGpu, 2);
 
             _btnStressRam = CreateStressButton("Тест RAM", Color.MediumSeaGreen);
             _btnStressRam.Click += BtnStressRam_Click;
-            stressButtons.Controls.Add(_btnStressRam, 2, 0);
+            stressButtons.Controls.Add(_btnStressRam, 4, 0);
+            stressButtons.SetColumnSpan(_btnStressRam, 2);
 
             _btnStressAll = CreateStressButton("Усе одразу", Color.DarkOrange);
             _btnStressAll.Click += BtnStressAll_Click;
-            stressButtons.Controls.Add(_btnStressAll, 3, 0);
+            stressButtons.Controls.Add(_btnStressAll, 0, 1);
+            stressButtons.SetColumnSpan(_btnStressAll, 3);
 
             _btnStressStop = CreateStressButton("Зупинити все", DangerRed);
             _btnStressStop.BackColor = DangerRed;
             _btnStressStop.ForeColor = Color.White;
             _btnStressStop.Click += BtnStressStop_Click;
-            stressButtons.Controls.Add(_btnStressStop, 4, 0);
+            stressButtons.Controls.Add(_btnStressStop, 3, 1);
+            stressButtons.SetColumnSpan(_btnStressStop, 3);
 
             stressWrapper.Controls.Add(stressButtons, 0, 1);
 
