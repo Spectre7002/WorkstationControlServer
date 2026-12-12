@@ -2016,7 +2016,7 @@ namespace WorkstationControlServer
         private void RefreshPorts(string desiredPort)
         {
             _cmbPort.Items.Clear();
-            _cmbPort.Items.Add("Авто (CH340)");
+            _cmbPort.Items.Add("Авто (ESP32 / CH340)");
 
             foreach (string port in SerialManager.GetPortNames())
             {
@@ -2084,11 +2084,11 @@ namespace WorkstationControlServer
             _btnConnect.Text = "Відключити";
             _btnConnect.BackColor = DangerRed;
             _btnConnect.FlatAppearance.BorderColor = DangerRed;
-            _lblSerialStatus.Text = port.Length == 0 ? "Очікування CH340..." : "Очікування " + port + "...";
+            _lblSerialStatus.Text = port.Length == 0 ? "Очікування плати..." : "Очікування " + port + "...";
             _lblSerialStatus.ForeColor = Color.DarkOrange;
             _statusDot.BackColor = Color.DarkOrange;
             AppendEspLog(
-                "--- Старт, порт: " + (port.Length == 0 ? "авто CH340" : port) +
+                "--- Старт, порт: " + (port.Length == 0 ? "авто ESP32/CH340" : port) +
                 ", " + _core.Config.Baud,
                 Color.Gray);
         }

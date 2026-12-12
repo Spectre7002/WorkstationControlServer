@@ -163,6 +163,15 @@ namespace WorkstationControlServer.Communication
 
         private void Serial_LineReceived(string line)
         {
+            // На вбудованому USB CDC разом із протоколом ідуть діагностичні
+            // логи прошивки ("[APP] ...") і повідомлення завантажувача.
+            // Вони не є JSON, тому це не помилка протоколу: мовчки ігноруємо,
+            // інакше на кожен лог ПК відповідав би пакетом "err".
+            if (!LooksLikeProtocolLine(line))
+            {
+                return;
+            }
+
             if (!Protocol.TryParseCommand(line, out EspCommand? command, out string error))
             {
                 if (error.Length > 0)
@@ -182,6 +191,23 @@ namespace WorkstationControlServer.Communication
             }
 
             HandleCommand(command);
+        }
+
+        // Протокол спілкується лише JSON-об'єктами, що починаються з '{'.
+        private static bool LooksLikeProtocolLine(string line)
+        {
+            for (int i = 0; i < line.Length; i++)
+            {
+                char ch = line[i];
+                if (ch == ' ' || ch == '\t')
+                {
+                    continue;
+                }
+
+                return ch == '{';
+            }
+
+            return false;
         }
 
         private void HandleCommand(EspCommand command)

@@ -526,8 +526,9 @@ void SerialLink::writeLine(const char* line)
         xSemaphoreTake(_writeMtx, portMAX_DELAY);
     }
 
-    ProtoSerial.write((const uint8_t*)line, strlen(line));
-    ProtoSerial.write('\n');
+    // Один виклик writeLine: рядок і '\n' ідуть у USB CDC та UART0
+    // атомарно, лог не може розірвати JSON-повідомлення.
+    ProtoSerial.writeLine(line);
     ProtoSerial.flush();
 
     if (_writeMtx != nullptr)

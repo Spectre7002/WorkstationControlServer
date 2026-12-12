@@ -146,31 +146,68 @@ namespace WorkstationControlServer.Communication
             }
         }
 
-        // Автопошук плати на CH340: WMI PnP-ім'я містить "(COMx)".
+        // Автопошук плати: спочатку класичний CH340 (USB-UART перехідник),
+        // потім вбудований USB-контролер ESP32-S3 (VID_303A,
+        // "USB Serial Device", "USB JTAG/serial debug unit").
+        // WMI PnP-ім'я містить "(COMx)", звідки і беремо номер порту.
         public static string? FindCh340Port()
         {
             try
             {
                 using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    "SELECT Name FROM Win32_PnPEntity WHERE Name LIKE '%CH340%'"))
+                    "SELECT Name, DeviceID FROM Win32_PnPEntity WHERE " +
+                    "Name LIKE '%CH340%' OR " +
+                    "Name LIKE '%USB Serial Device%' OR " +
+                    "Name LIKE '%USB JTAG/serial%' OR " +
+                    "Name LIKE '%USB JTAG%' OR " +
+                    "DeviceID LIKE '%VID_303A%'"))
                 {
+                    string? fallback = null;
+
                     foreach (ManagementBaseObject item in searcher.Get())
                     {
                         using (ManagementBaseObject device = item)
                         {
                             string name = (device["Name"] as string) ?? string.Empty;
-                            Match match = Regex.Match(name, @"\((COM\d+)\)", RegexOptions.IgnoreCase);
-                            if (match.Success)
+
+                            // Bluetooth-порти теж звуться "Serial", але до плати
+                            // не належать і можуть перехопити автопошук.
+                            if (name.IndexOf("Bluetooth", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
-                                return match.Groups[1].Value.ToUpperInvariant();
+                                continue;
+                            }
+
+                            Match match = Regex.Match(name, @"\((COM\d+)\)", RegexOptions.IgnoreCase);
+                            if (!match.Success)
+                            {
+                                continue;
+                            }
+
+                            string port = match.Groups[1].Value.ToUpperInvariant();
+
+                            // CH340 - найпередбачуваніший варіант, тому його
+                            // повертаємо одразу, якщо він присутній.
+                            if (name.IndexOf("CH340", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                return port;
+                            }
+
+                            if (fallback == null)
+                            {
+                                fallback = port;
                             }
                         }
+                    }
+
+                    if (fallback != null)
+                    {
+                        return fallback;
                     }
                 }
             }
             catch (Exception ex)
             {
-                Console.WriteLine("Помилка пошуку CH340: " + ex.Message);
+                Console.WriteLine("Помилка пошуку порту плати: " + ex.Message);
             }
 
             return null;
@@ -246,7 +283,10 @@ namespace WorkstationControlServer.Communication
 
             SerialPort port = new SerialPort(portName, _baudRate, Parity.None, 8, StopBits.One);
             port.Handshake = Handshake.None;
-            port.DtrEnable = false;
+            // Вбудований USB CDC ESP32-S3 починає приймати й передавати дані
+            // лише після того, як хост підняв DTR. RTS лишаємо вимкненим:
+            // одночасне DTR+RTS переводить плату в режим завантажувача/скидання.
+            port.DtrEnable = true;
             port.RtsEnable = false;
             port.ReadTimeout = 1000;
             port.WriteTimeout = 1000;
@@ -260,6 +300,19 @@ namespace WorkstationControlServer.Communication
                 Console.WriteLine("Не вдалося відкрити " + portName + ": " + ex.Message);
                 port.Dispose();
                 return false;
+            }
+
+            // Деякі драйвери USB CDC скидають лінійний стан під час Open,
+            // тому підтверджуємо його ще раз після відкриття порту.
+            // Збій тут не привід закривати вже відкритий порт.
+            try
+            {
+                port.DtrEnable = true;
+                port.RtsEnable = false;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Не вдалося підняти DTR на " + portName + ": " + ex.Message);
             }
 
             lock (_sync)
@@ -287,11 +340,30 @@ namespace WorkstationControlServer.Communication
         {
             if (!string.IsNullOrEmpty(_portName))
             {
-                return _portName;
+                // Збережений порт міг зникнути після перепрошивки: вбудований
+                // USB CDC отримує новий COM-номер. Тоді повертаємось до
+                // автопошуку, інакше програма вічно чекала б неіснуючий COM5.
+                if (IsPortPresent(_portName))
+                {
+                    return _portName;
+                }
             }
 
             string? found = FindCh340Port();
             return found ?? string.Empty;
+        }
+
+        private static bool IsPortPresent(string portName)
+        {
+            foreach (string name in GetPortNames())
+            {
+                if (string.Equals(name, portName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private void ReadAvailable()

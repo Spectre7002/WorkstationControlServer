@@ -4,8 +4,9 @@
 //   ядро 0 - serial (rx/tx протоколу), тут же Arduino loop;
 //   ядро 1 - LVGL (lv_timer_handler кожні 5 мс) і watchdog.
 //
-// Порти: Serial (UART0/CH340, 921600 бод) - протокол,
-//        USBSerial (TinyUSB CDC) - логи, USBMSC - віртуальний диск.
+// Порти: Serial (вбудований USB CDC, USB-OTG) і Serial0 (UART0/CH340, 921600 бод)
+//        - протокол на обох одночасно; USBSerial/USBMSC доступні лише в режимі
+//        TinyUSB (ARDUINO_USB_MODE=0).
 
 #include <Arduino.h>
 #include <esp_task_wdt.h>
@@ -29,7 +30,12 @@ void setup()
 {
     testPortsBegin(false);
 
-    const bool mscReady = usbStorage::begin();
+    // USBMSC можливий лише через TinyUSB (ARDUINO_USB_MODE=0). У режимі
+    // вбудованого USB Serial/JTAG (USB_MODE=1) канал зайнятий протоколом.
+    bool mscReady = false;
+#if !ARDUINO_USB_MODE
+    mscReady = usbStorage::begin();
+#endif
 
 #if !ARDUINO_USB_MODE
     USB.productName("WorkstationControl");
@@ -46,7 +52,11 @@ void setup()
     }
     else
     {
+#if ARDUINO_USB_MODE
+        logLn("[USB] MSC вимкнено: USB-OTG працює як CDC для протоколу");
+#else
         logLn("[USB] УВАГА: не вдалося ініціалізувати FFat/USBMSC");
+#endif
     }
 
     reportPsram("APP");
