@@ -53,7 +53,8 @@ public:
     bool sendBrightness(int value);
     bool sendSystem(const char* action);
     bool sendStressStart(const char* target);
-    bool sendStressStop();
+    // Порожній target - зупинити всі тести (старий формат stress_stop).
+    bool sendStressStop(const char* target = nullptr);
     bool sendSessionReset();
 
     // Поки користувач тягне ползунок, вхідні vol/apps ігноруються,

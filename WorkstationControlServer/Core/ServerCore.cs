@@ -470,6 +470,17 @@ namespace WorkstationControlServer.Core
             _stressManager.StopAll();
         }
 
+        /// <summary>Зупиняє лише вказаний тест: "CPU", "GPU", "RAM" або "ALL".</summary>
+        public void StopStress(string target)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _stressManager.StopTest(target);
+        }
+
         /// <summary>Починає новий сеанс статистики.</summary>
         public void ResetSession()
         {

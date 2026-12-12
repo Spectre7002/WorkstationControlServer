@@ -141,6 +141,12 @@ namespace WorkstationControlServer.Tests
             Assert.True(Protocol.TryParseCommand("{\"cmd\":\"stress_stop\"}", out EspCommand? stop, out _));
             Assert.NotNull(stop);
             Assert.Equal(EspCommandType.StressStop, stop!.Type);
+            Assert.Equal(string.Empty, stop.Action);
+
+            Assert.True(Protocol.TryParseCommand("{\"cmd\":\"stress_stop\",\"target\":\"gpu\"}", out EspCommand? stopGpu, out _));
+            Assert.NotNull(stopGpu);
+            Assert.Equal(EspCommandType.StressStop, stopGpu!.Type);
+            Assert.Equal("GPU", stopGpu.Action);
 
             Assert.True(Protocol.TryParseCommand("{\"cmd\":\"session_reset\"}", out EspCommand? reset, out _));
             Assert.NotNull(reset);
@@ -205,6 +211,7 @@ namespace WorkstationControlServer.Tests
             Assert.Equal(88, root.GetProperty("max_cpu_temp").GetInt32());
             Assert.Equal(79, root.GetProperty("max_gpu_temp").GetInt32());
             Assert.Equal(60.0, root.GetProperty("avg_cpu_load").GetDouble(), 1);
+            Assert.Equal(40.0, root.GetProperty("avg_gpu_load").GetDouble(), 1);
         }
 
         [Fact]
@@ -236,6 +243,8 @@ namespace WorkstationControlServer.Tests
         [InlineData("{\"c\":\"sys\",\"a\":\"reboot\"}", "bad system action")]
         [InlineData("{\"cmd\":\"stress_start\"}", "missing target")]
         [InlineData("{\"cmd\":\"stress_start\",\"target\":\"disk\"}", "bad stress target")]
+        [InlineData("{\"cmd\":\"stress_stop\",\"target\":\"disk\"}", "bad stress target")]
+        [InlineData("{\"cmd\":\"stress_stop\",\"target\":5}", "bad stress target")]
         [InlineData("{\"cmd\":\"wat\"}", "unknown command")]
         [InlineData("{\"c\":\"wat\"}", "unknown command")]
         [InlineData("{\"x\":1}", "missing c")]

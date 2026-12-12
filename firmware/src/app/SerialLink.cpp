@@ -314,6 +314,7 @@ void SerialLink::handleLine(const char* line)
         view.maxCpuTemp = doc["max_cpu_temp"] | 0;
         view.maxGpuTemp = doc["max_gpu_temp"] | 0;
         view.avgCpuLoad = doc["avg_cpu_load"] | 0.0f;
+        view.avgGpuLoad = doc["avg_gpu_load"] | 0.0f;
 
         copyUtf8(view.stress, sizeof(view.stress), doc["stress"] | "");
         copyUtf8(view.time, sizeof(view.time), doc["time"] | "");
@@ -607,7 +608,15 @@ void SerialLink::txLoop()
                 break;
             }
             case OUT_STRESS_STOP:
-                snprintf(buffer, sizeof(buffer), "{\"cmd\":\"stress_stop\"}");
+                if (msg.action[0] != '\0')
+                {
+                    snprintf(buffer, sizeof(buffer),
+                             "{\"cmd\":\"stress_stop\",\"target\":\"%s\"}", msg.action);
+                }
+                else
+                {
+                    snprintf(buffer, sizeof(buffer), "{\"cmd\":\"stress_stop\"}");
+                }
                 break;
             case OUT_SESSION_RESET:
                 snprintf(buffer, sizeof(buffer), "{\"cmd\":\"session_reset\"}");
@@ -972,10 +981,24 @@ bool SerialLink::sendStressStart(const char* target)
     return enqueue(msg);
 }
 
-bool SerialLink::sendStressStop()
+bool SerialLink::sendStressStop(const char* target)
 {
     OutMsg msg;
     msg.type = OUT_STRESS_STOP;
+
+    if (target != nullptr && target[0] != '\0')
+    {
+        if (strcmp(target, "CPU") != 0 &&
+            strcmp(target, "GPU") != 0 &&
+            strcmp(target, "RAM") != 0 &&
+            strcmp(target, "ALL") != 0)
+        {
+            return false;
+        }
+
+        copyUtf8(msg.action, sizeof(msg.action), target);
+    }
+
     return enqueue(msg);
 }
 

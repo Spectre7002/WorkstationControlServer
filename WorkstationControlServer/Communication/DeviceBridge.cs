@@ -294,7 +294,15 @@ namespace WorkstationControlServer.Communication
                     break;
 
                 case EspCommandType.StressStop:
-                    EnqueueStressOperation(_core.StopStress);
+                    if (command.Action.Length == 0)
+                    {
+                        EnqueueStressOperation(_core.StopStress);
+                    }
+                    else
+                    {
+                        EnqueueStressOperation(() => _core.StopStress(command.Action));
+                    }
+
                     break;
 
                 case EspCommandType.SessionReset:

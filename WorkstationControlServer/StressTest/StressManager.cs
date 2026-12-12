@@ -3,9 +3,9 @@ using System;
 namespace WorkstationControlServer.StressTest
 {
     /// <summary>
-    /// Фасад над навантажувачами CPU, GPU та RAM. Керує запуском
-    /// окремих тестів або екстремального режиму «все одразу» та
-    /// повертає поточний стан у вигляді рядка на кшталт "CPU+GPU".
+    /// Фасад над навантажувачами CPU, GPU та RAM. Керує запуском,
+    /// перемиканням (увімк./вимк.) окремих тестів або режиму «усе одразу»
+    /// та повертає поточний стан у вигляді рядка на кшталт "CPU+GPU".
     /// </summary>
     public sealed class StressManager : IDisposable
     {
@@ -34,25 +34,10 @@ namespace WorkstationControlServer.StressTest
             _ram = ram ?? throw new ArgumentNullException(nameof(ram));
         }
 
-        public CpuStressor Cpu
-        {
-            get { return _cpu; }
-        }
+        public CpuStressor Cpu => _cpu;
+        public GpuStressor Gpu => _gpu;
+        public RamStressor Ram => _ram;
 
-        public GpuStressor Gpu
-        {
-            get { return _gpu; }
-        }
-
-        public RamStressor Ram
-        {
-            get { return _ram; }
-        }
-
-        /// <summary>
-        /// Запускає вказаний тест: "CPU", "GPU", "RAM" або "ALL".
-        /// Регістр і пробіли навколо значення не мають значення.
-        /// </summary>
         public void StartTest(string target)
         {
             string normalized = (target ?? string.Empty).Trim().ToUpperInvariant();
@@ -78,16 +63,83 @@ namespace WorkstationControlServer.StressTest
                         _ram.StartRam();
                         break;
                     default:
-                        throw new ArgumentException("Невідома ціль стресс-тесту: " + target, nameof(target));
+                        throw new ArgumentException("Невідома ціль стрес-тесту: " + target, nameof(target));
                 }
             }
         }
 
-        /// <summary>Зупиняє всі активні тести.</summary>
+        public void StopTest(string target)
+        {
+            string normalized = (target ?? string.Empty).Trim().ToUpperInvariant();
+
+            lock (_operationSync)
+            {
+                switch (normalized)
+                {
+                    case TargetCpu:
+                        _cpu.StopCpu();
+                        break;
+                    case TargetGpu:
+                        _gpu.StopGpu();
+                        break;
+                    case TargetRam:
+                        _ram.StopRam();
+                        break;
+                    case TargetAll:
+                        _cpu.StopCpu();
+                        _gpu.StopGpu();
+                        _ram.StopRam();
+                        break;
+                    default:
+                        throw new ArgumentException("Невідома ціль стрес-тесту: " + target, nameof(target));
+                }
+            }
+        }
+
+        public void ToggleTest(string target)
+        {
+            string normalized = (target ?? string.Empty).Trim().ToUpperInvariant();
+
+            lock (_operationSync)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+
+                switch (normalized)
+                {
+                    case TargetCpu:
+                        if (_cpu.IsCpuRunning) _cpu.StopCpu();
+                        else _cpu.StartCpu();
+                        break;
+                    case TargetGpu:
+                        if (_gpu.IsGpuRunning) _gpu.StopGpu();
+                        else _gpu.StartGpu();
+                        break;
+                    case TargetRam:
+                        if (_ram.IsRamRunning) _ram.StopRam();
+                        else _ram.StartRam();
+                        break;
+                    case TargetAll:
+                        if (_cpu.IsCpuRunning && _gpu.IsGpuRunning && _ram.IsRamRunning)
+                        {
+                            _cpu.StopCpu();
+                            _gpu.StopGpu();
+                            _ram.StopRam();
+                        }
+                        else
+                        {
+                            _cpu.StartCpu();
+                            _gpu.StartGpu();
+                            _ram.StartRam();
+                        }
+                        break;
+                    default:
+                        throw new ArgumentException("Невідома ціль стрес-тесту: " + target, nameof(target));
+                }
+            }
+        }
+
         public void StopAll()
         {
-            // Зупинка може тривати секунди (Join + GC). Тримаємо окремий
-            // замок операцій, щоб GetActiveStatus з UI-таймера не чекав її.
             lock (_operationSync)
             {
                 _cpu.StopCpu();
@@ -96,14 +148,8 @@ namespace WorkstationControlServer.StressTest
             }
         }
 
-        /// <summary>
-        /// Активні тести у вигляді "CPU+GPU+RAM" або "NONE", якщо
-        /// нічого не запущено.
-        /// </summary>
         public string GetActiveStatus()
         {
-            // Без замка менеджера: кожен навантажувач сам синхронізує свій
-            // стан, а StopAll навмисно не блокує цей швидкий шлях.
             string status = string.Empty;
 
             if (_cpu.IsCpuRunning)

@@ -2,8 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using WorkstationControlServer.Audio;
 using WorkstationControlServer.Communication;
@@ -15,8 +19,6 @@ using WorkstationControlServer.Statistics;
 using WorkstationControlServer.StressTest;
 using WorkstationControlServer.SystemActions;
 using WorkstationControlServer.UI;
-using System.IO;
-using System.Text;
 
 namespace WorkstationControlServer
 {
@@ -24,21 +26,23 @@ namespace WorkstationControlServer
     {
         private ServerCore _core;
 
-        private TextBox _txtTasks;
-        private TextBox _txtNetwork;
-        private Button _btnStart;
+        private ListView _lvTasks = null!;
+        private TextBox _txtNetwork = null!;
+        private Button _btnStart = null!;
 
-        private TrackBar _tbBrightness;
-        private TrackBar _tbVolume;
-        private CheckBox _chkMute;
-        private CheckBox _chkMicMute;
+        private TrackBar _tbBrightness = null!;
+        private TrackBar _tbVolume = null!;
+        private Label _lblBrightnessVal = null!;
+        private Label _lblVolumeVal = null!;
+        private CheckBox _chkMute = null!;
+        private CheckBox _chkMicMute = null!;
 
-        private FlowLayoutPanel _pnlApps;
-        private Dictionary<string, Panel> _appPanels;
+        private FlowLayoutPanel _pnlApps = null!;
+        private readonly Dictionary<string, Panel> _appPanels;
 
-        private Label _lblTrackTitle;
-        private Label _lblTrackArtist;
-        private PictureBox _picAlbumArt;
+        private Label _lblTrackTitle = null!;
+        private Label _lblTrackArtist = null!;
+        private PictureBox _picAlbumArt = null!;
 
         private SerialManager _serial = null!;
         private DeviceBridge _bridge = null!;
@@ -48,7 +52,7 @@ namespace WorkstationControlServer
         private Panel _statusDot = null!;
         private Button _btnResetSession = null!;
         private TabControl _tabs = null!;
-        private Panel _monitorContent = null!;
+
         private Label _lblCpuTemp = null!;
         private Label _lblGpuTemp = null!;
         private Label _lblRamUsage = null!;
@@ -58,17 +62,26 @@ namespace WorkstationControlServer
         private Label _lblCpuExtra = null!;
         private Label _lblGpuExtra = null!;
         private Label _lblRamExtra = null!;
-        private ProgressBar _barCpuLoad = null!;
-        private ProgressBar _barGpuLoad = null!;
-        private ProgressBar _barRamLoad = null!;
+        private SleekBar _barCpuLoad = null!;
+        private SleekBar _barGpuLoad = null!;
+        private SleekBar _barRamLoad = null!;
+
         private Button _btnStressCpu = null!;
         private Button _btnStressGpu = null!;
         private Button _btnStressRam = null!;
         private Button _btnStressAll = null!;
         private Button _btnStressStop = null!;
+        private Label _lblStressLiveInfo = null!;
         private System.Windows.Forms.Timer _stressUiTimer = null!;
+
         private LineChartControl _tempChart = null!;
         private LineChartControl _loadChart = null!;
+        private Label _lblTempCpuStat = null!;
+        private Label _lblTempGpuStat = null!;
+        private Label _lblLoadCpuStat = null!;
+        private Label _lblLoadGpuStat = null!;
+        private Label _lblLoadRamStat = null!;
+
         private Label _lblSessionTime = null!;
         private Label _lblSessionPeakCpu = null!;
         private Label _lblSessionPeakGpu = null!;
@@ -78,6 +91,7 @@ namespace WorkstationControlServer
         private Label _lblSessionPeakRam = null!;
         private Label _lblSessionSamples = null!;
         private Button _btnSaveReport = null!;
+
         private RichTextBox _rtbEspLog = null!;
         private Button _btnLogPause = null!;
         private TextBox _txtManual = null!;
@@ -95,10 +109,20 @@ namespace WorkstationControlServer
         private bool _isMonitoring = false;
         private bool _espLogPaused = false;
 
-        // Останні 200 рядків ESP Console. RichTextBox із 60000 символами
-        // тримає помітний обсяг керованої та нативної памʼяті, а в треї
-        // лог ніхто не читає.
         private const int EspLogMaxLines = 200;
+
+        private static readonly Color BgCanvas = Color.FromArgb(243, 244, 246);
+        private static readonly Color BgCard = Color.White;
+        private static readonly Color BgSubtle = Color.FromArgb(248, 249, 251);
+        private static readonly Color BorderHairline = Color.FromArgb(220, 224, 230);
+        private static readonly Color TextPrimary = Color.FromArgb(24, 27, 32);
+        private static readonly Color TextSecondary = Color.FromArgb(95, 103, 115);
+        private static readonly Color AccentBlue = Color.FromArgb(37, 99, 235);
+        private static readonly Color DangerRed = Color.FromArgb(210, 45, 45);
+
+        private static readonly Color ColorSeriesCpu = Color.OrangeRed;
+        private static readonly Color ColorSeriesGpu = Color.DodgerBlue;
+        private static readonly Color ColorSeriesRam = Color.MediumSeaGreen;
 
         private string _lastPingStr = "Очікування мережевої активності...";
         private double _downloadMBps;
@@ -129,12 +153,10 @@ namespace WorkstationControlServer
 
             SetupTray();
 
-            this.Shown += new EventHandler(Form1_Shown);
-            this.Resize += new EventHandler(Form1_Resize);
+            this.Shown += Form1_Shown;
+            this.Resize += Form1_Resize;
         }
 
-        // Згортання вікна теж ховає його в трей: панель завдань не
-        // повинна тримати порожнє вікно, поки працює моніторинг.
         private void Form1_Resize(object? sender, EventArgs e)
         {
             if (WindowState == FormWindowState.Minimized && _core.Config.CloseToTray)
@@ -143,25 +165,24 @@ namespace WorkstationControlServer
             }
         }
 
-        // Трей: показати вікно, вибрати порт, увімкнути автозапуск, вийти.
         private void SetupTray()
         {
             _trayPortMenu = new ToolStripMenuItem("Порт");
-            _trayAutostartItem = new ToolStripMenuItem("Автозапуск із Windows");
-            _trayAutostartItem.CheckOnClick = false;
-            _trayAutostartItem.Click += new EventHandler(TrayAutostart_Click);
+            _trayAutostartItem = new ToolStripMenuItem("Автозапуск із Windows")
+            {
+                CheckOnClick = false
+            };
+            _trayAutostartItem.Click += TrayAutostart_Click;
 
             ToolStripMenuItem showItem = new ToolStripMenuItem("Показати");
             showItem.Font = new Font(showItem.Font, FontStyle.Bold);
-            showItem.Click += new EventHandler(TrayShow_Click);
+            showItem.Click += TrayShow_Click;
 
             ToolStripMenuItem exitItem = new ToolStripMenuItem("Вихід");
-            exitItem.Click += new EventHandler(TrayExit_Click);
+            exitItem.Click += TrayExit_Click;
 
             _trayMenu = new ContextMenuStrip();
-            // Список портів оновлюємо під час відкриття меню: адаптер,
-            // підключений після старту програми, теж має бути доступним.
-            _trayMenu.Opening += new System.ComponentModel.CancelEventHandler(TrayMenu_Opening);
+            _trayMenu.Opening += TrayMenu_Opening;
             _trayMenu.Items.Add(showItem);
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(_trayPortMenu);
@@ -169,12 +190,14 @@ namespace WorkstationControlServer
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add(exitItem);
 
-            _trayIcon = new NotifyIcon();
-            _trayIcon.Icon = SystemIcons.Application;
-            _trayIcon.Text = "Workstation Control Server";
-            _trayIcon.ContextMenuStrip = _trayMenu;
-            _trayIcon.Visible = true;
-            _trayIcon.DoubleClick += new EventHandler(TrayShow_Click);
+            _trayIcon = new NotifyIcon
+            {
+                Icon = SystemIcons.Application,
+                Text = "Workstation Control Server",
+                ContextMenuStrip = _trayMenu,
+                Visible = true
+            };
+            _trayIcon.DoubleClick += TrayShow_Click;
 
             RefreshTrayPortMenu();
         }
@@ -188,20 +211,24 @@ namespace WorkstationControlServer
 
             _trayPortMenu.DropDownItems.Clear();
 
-            ToolStripMenuItem autoItem = new ToolStripMenuItem("Авто (CH340)");
-            autoItem.Tag = string.Empty;
-            autoItem.Checked = (_cmbPort != null && _cmbPort.SelectedIndex <= 0);
-            autoItem.Click += new EventHandler(TrayPort_Click);
+            ToolStripMenuItem autoItem = new ToolStripMenuItem("Авто (CH340)")
+            {
+                Tag = string.Empty,
+                Checked = (_cmbPort != null && _cmbPort.SelectedIndex <= 0)
+            };
+            autoItem.Click += TrayPort_Click;
             _trayPortMenu.DropDownItems.Add(autoItem);
 
             string[] ports = SerialManager.GetPortNames();
             for (int i = 0; i < ports.Length; i++)
             {
-                ToolStripMenuItem item = new ToolStripMenuItem(ports[i]);
-                item.Tag = ports[i];
-                item.Checked = (_cmbPort != null && _cmbPort.SelectedIndex > 0 &&
-                    string.Equals(_cmbPort.SelectedItem as string, ports[i], StringComparison.OrdinalIgnoreCase));
-                item.Click += new EventHandler(TrayPort_Click);
+                ToolStripMenuItem item = new ToolStripMenuItem(ports[i])
+                {
+                    Tag = ports[i],
+                    Checked = (_cmbPort != null && _cmbPort.SelectedIndex > 0 &&
+                        string.Equals(_cmbPort.SelectedItem as string, ports[i], StringComparison.OrdinalIgnoreCase))
+                };
+                item.Click += TrayPort_Click;
                 _trayPortMenu.DropDownItems.Add(item);
             }
 
@@ -215,16 +242,13 @@ namespace WorkstationControlServer
 
         private void TrayPort_Click(object? sender, EventArgs e)
         {
-            ToolStripMenuItem? item = sender as ToolStripMenuItem;
-            if (item == null || _cmbPort == null)
+            if (sender is not ToolStripMenuItem item || _cmbPort == null)
             {
                 return;
             }
 
             string port = (item.Tag as string) ?? string.Empty;
 
-            // Порт змінюється лише на зупиненому менеджері: SerialManager
-            // не вміє перемикати порт на льоту.
             bool wasRunning = _serial.IsRunning;
             if (wasRunning)
             {
@@ -232,9 +256,6 @@ namespace WorkstationControlServer
                 _btnConnect.Text = "Підключити";
             }
 
-            // Актуальний список COM-портів на момент кліку: адаптер, який
-            // з'явився після Form1_Shown, обирається за іменем, а не
-            // скидається на «Авто».
             RefreshPorts(port);
             SetPort(port);
 
@@ -257,7 +278,7 @@ namespace WorkstationControlServer
 
             if (!ok)
             {
-                AppendEspLog("--- Автозапуск: " + message, Color.Firebrick);
+                AppendEspLog("--- Автозапуск: " + message, DangerRed);
                 Log.Info("автозапуск: " + message);
                 MessageBox.Show(message, "Автозапуск", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
@@ -304,9 +325,6 @@ namespace WorkstationControlServer
             }
 
             _core.UiHidden = false;
-
-            // Вікно було приховане у треї: аудіо та медіа не оновлювалися,
-            // тому повторно публікуємо актуальний кеш стану в UI.
             _core.RequestUiRefresh();
 
             Activate();
@@ -315,14 +333,11 @@ namespace WorkstationControlServer
 
         private void HideToTray()
         {
-            // Прихована форма звільняє обкладинку й текстові буфери:
-            // у треї вони не потрібні, а PictureBox тримає нативний GDI+.
             _picAlbumArt.Image?.Dispose();
             _picAlbumArt.Image = null;
             _rtbEspLog.Clear();
 
             _core.UiHidden = true;
-
             Hide();
 
             if (!_trayHintShown && _trayIcon != null)
@@ -338,9 +353,6 @@ namespace WorkstationControlServer
             ReleaseMemory();
         }
 
-        // Вивантажує сторінки, які .NET уже не використовує. Виклик
-        // дешевий, тому його робимо лише на переході «у трей», а не
-        // в циклі опитування.
         private static void ReleaseMemory()
         {
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
@@ -363,255 +375,1013 @@ namespace WorkstationControlServer
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr minimumWorkingSetSize, IntPtr maximumWorkingSetSize);
 
+        // =========================================================================
+        //                         ПОБУДОВА ІНТЕРФЕЙСУ (UI)
+        // =========================================================================
+
         private void SetupUI()
         {
-            this.Font = new Font("Segoe UI", 12F, FontStyle.Regular);
-            Rectangle workingArea = Screen.FromPoint(Cursor.Position).WorkingArea;
-            this.ClientSize = new Size(
-                Math.Min(1200, Math.Max(850, workingArea.Width - 40)),
-                Math.Min(890, Math.Max(600, workingArea.Height - 80)));
-            // Мінімум із плану: 850x600. Нижче цього вкладки вже не
-            // вміщають кнопки без обрізання тексту.
-            this.MinimumSize = new Size(850, 600);
+            this.AutoScaleMode = AutoScaleMode.Dpi;
+            this.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular);
+            this.BackColor = BgCanvas;
+            this.ForeColor = TextPrimary;
             this.Text = "Workstation Control Server";
             this.FormBorderStyle = FormBorderStyle.Sizable;
             this.MaximizeBox = true;
             this.StartPosition = FormStartPosition.CenterScreen;
-            this.AutoScaleMode = AutoScaleMode.Font;
 
-            // ================= КОРІНЬ: ПАНЕЛЬ ЗВ'ЯЗКУ + ВКЛАДКИ =================
-            TableLayoutPanel root = new TableLayoutPanel();
-            root.Dock = DockStyle.Fill;
-            root.ColumnCount = 1;
-            root.RowCount = 2;
-            root.Padding = new Padding(8);
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54F));
+            Rectangle workingArea = Screen.FromPoint(Cursor.Position).WorkingArea;
+            int minW = Math.Min(820, Math.Max(680, workingArea.Width - 20));
+            int minH = Math.Min(540, Math.Max(460, workingArea.Height - 20));
+            this.MinimumSize = new Size(minW, minH);
+
+            int targetW = Math.Min(1060, Math.Max(minW, workingArea.Width - 48));
+            int targetH = Math.Min(690, Math.Max(minH, workingArea.Height - 48));
+            this.ClientSize = new Size(targetW, targetH);
+
+            TableLayoutPanel root = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                Padding = new Padding(12, 10, 12, 12),
+                BackColor = BgCanvas
+            };
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             this.Controls.Add(root);
 
-            // Верхня панель: вибір COM-порту, підключення, індикатор
-            // стану та скидання сеансу. Кнопки AutoSize + Padding, щоб
-            // текст не обрізався за жодного масштабування.
-            TableLayoutPanel topBar = new TableLayoutPanel();
-            topBar.Dock = DockStyle.Fill;
-            topBar.ColumnCount = 6;
-            topBar.RowCount = 1;
-            topBar.Margin = new Padding(0);
-            topBar.Padding = new Padding(0, 3, 0, 3);
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 170F));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 34F));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            root.Controls.Add(topBar, 0, 0);
+            root.Controls.Add(BuildTopConnectionBar(), 0, 0);
 
-            Label lblPort = new Label();
-            lblPort.Text = "Порт:";
-            lblPort.AutoSize = true;
-            lblPort.Anchor = AnchorStyles.Left;
-            lblPort.Margin = new Padding(0, 0, 8, 0);
-            topBar.Controls.Add(lblPort, 0, 0);
-
-            _cmbPort = new ComboBox();
-            _cmbPort.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            _cmbPort.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cmbPort.Margin = new Padding(0, 0, 8, 0);
-            // Лише зміна користувачем: RefreshPorts міняє індекс програмно.
-            _cmbPort.SelectionChangeCommitted += new EventHandler(CmbPort_SelectionChangeCommitted);
-            topBar.Controls.Add(_cmbPort, 1, 0);
-
-            _btnConnect = new Button();
-            _btnConnect.Text = "Підключити";
-            _btnConnect.AutoSize = true;
-            _btnConnect.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            _btnConnect.Anchor = AnchorStyles.Left;
-            _btnConnect.Padding = new Padding(14, 6, 14, 6);
-            _btnConnect.Margin = new Padding(0, 0, 8, 0);
-            _btnConnect.Click += new EventHandler(BtnConnect_Click);
-            topBar.Controls.Add(_btnConnect, 2, 0);
-
-            _statusDot = new Panel();
-            _statusDot.Size = new Size(14, 14);
-            _statusDot.BackColor = Color.Firebrick;
-            _statusDot.Anchor = AnchorStyles.None;
-            topBar.Controls.Add(_statusDot, 3, 0);
-
-            _lblSerialStatus = new Label();
-            _lblSerialStatus.Text = "Порт не підключено";
-            _lblSerialStatus.AutoEllipsis = true;
-            _lblSerialStatus.TextAlign = ContentAlignment.MiddleLeft;
-            _lblSerialStatus.Dock = DockStyle.Fill;
-            _lblSerialStatus.ForeColor = Color.Firebrick;
-            _lblSerialStatus.Margin = new Padding(6, 0, 8, 0);
-            topBar.Controls.Add(_lblSerialStatus, 4, 0);
-
-            _btnResetSession = new Button();
-            _btnResetSession.Text = "Скинути сеанс";
-            _btnResetSession.AutoSize = true;
-            _btnResetSession.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            _btnResetSession.Anchor = AnchorStyles.Right;
-            _btnResetSession.Padding = new Padding(14, 6, 14, 6);
-            _btnResetSession.Click += new EventHandler(BtnResetSession_Click);
-            topBar.Controls.Add(_btnResetSession, 5, 0);
-
-            // ================= ВКЛАДКИ =================
-            _tabs = new TabControl();
-            _tabs.Dock = DockStyle.Fill;
-            _tabs.Margin = new Padding(0, 6, 0, 0);
+            _tabs = new TabControl
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 8, 0, 0),
+                Padding = new Point(12, 5)
+            };
             root.Controls.Add(_tabs, 0, 1);
 
-            // Вкладка 1: картки метрик, пульт стрес-тестів і наявні
-            // панелі керування у прокручуваному контейнері.
-            TabPage tabMonitor = new TabPage("Моніторинг");
-            tabMonitor.Padding = new Padding(4);
+            _tabs.TabPages.Add(BuildMonitorTab());
+            _tabs.TabPages.Add(BuildMediaAudioTab());
+            _tabs.TabPages.Add(BuildGraphsTab());
+            _tabs.TabPages.Add(BuildStressAndSessionTab());
+            _tabs.TabPages.Add(BuildConsoleTab());
+            _tabs.SelectedIndexChanged += Tabs_SelectedIndexChanged;
 
-            TableLayoutPanel monitorLayout = new TableLayoutPanel();
-            monitorLayout.Dock = DockStyle.Fill;
-            monitorLayout.ColumnCount = 1;
-            monitorLayout.RowCount = 3;
-            monitorLayout.Padding = new Padding(8);
-            monitorLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 190F));
-            monitorLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112F));
-            monitorLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            tabMonitor.Controls.Add(monitorLayout);
-
-            // Три рівні за шириною картки: CPU, GPU, RAM.
-            TableLayoutPanel cards = new TableLayoutPanel();
-            cards.Dock = DockStyle.Fill;
-            cards.ColumnCount = 3;
-            cards.RowCount = 1;
-            cards.Margin = new Padding(0);
-            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
-            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
-            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34F));
-            monitorLayout.Controls.Add(cards, 0, 0);
-
-            cards.Controls.Add(CreateMetricCard("CPU", out _lblCpuTemp, out _barCpuLoad, out _lblCpuLoad, out _lblCpuExtra), 0, 0);
-            cards.Controls.Add(CreateMetricCard("GPU", out _lblGpuTemp, out _barGpuLoad, out _lblGpuLoad, out _lblGpuExtra), 1, 0);
-            cards.Controls.Add(CreateMetricCard("RAM", out _lblRamUsage, out _barRamLoad, out _lblRamDetail, out _lblRamExtra), 2, 0);
-
-            // Пульт стрес-тестів під картками.
-            GroupBox stressBox = new GroupBox();
-            stressBox.Text = "Стрес-тести";
-            stressBox.Dock = DockStyle.Fill;
-            stressBox.Margin = new Padding(0, 8, 0, 8);
-            stressBox.Padding = new Padding(10, 8, 10, 10);
-            monitorLayout.Controls.Add(stressBox, 0, 1);
-
-            TableLayoutPanel stressButtons = new TableLayoutPanel();
-            stressButtons.Dock = DockStyle.Fill;
-            stressButtons.ColumnCount = 5;
-            stressButtons.RowCount = 1;
-            stressButtons.Margin = new Padding(0);
-            for (int i = 0; i < 5; i++)
+            _stressUiTimer = new System.Windows.Forms.Timer
             {
-                stressButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20F));
+                Interval = 500
+            };
+            _stressUiTimer.Tick += StressUiTimer_Tick;
+        }
+
+        private Control BuildTopConnectionBar()
+        {
+            Panel barCard = CreateAutoCard();
+            barCard.Margin = new Padding(0);
+            barCard.Padding = new Padding(12, 7, 12, 7);
+
+            TableLayoutPanel topBar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 6,
+                RowCount = 1,
+                Margin = new Padding(0)
+            };
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150F));
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 22F));
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            barCard.Controls.Add(topBar);
+
+            Label lblPort = new Label
+            {
+                Text = "Порт:",
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                Margin = new Padding(0, 0, 8, 0)
+            };
+            topBar.Controls.Add(lblPort, 0, 0);
+
+            _cmbPort = new ComboBox
+            {
+                Anchor = AnchorStyles.Left | AnchorStyles.Right,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.System,
+                Margin = new Padding(0, 2, 8, 2)
+            };
+            _cmbPort.SelectionChangeCommitted += CmbPort_SelectionChangeCommitted;
+            topBar.Controls.Add(_cmbPort, 1, 0);
+
+            _btnConnect = CreatePrimaryButton("Підключити", AccentBlue);
+            _btnConnect.Margin = new Padding(0, 0, 10, 0);
+            _btnConnect.Click += BtnConnect_Click;
+            topBar.Controls.Add(_btnConnect, 2, 0);
+
+            _statusDot = new Panel
+            {
+                Size = new Size(10, 10),
+                BackColor = DangerRed,
+                Anchor = AnchorStyles.None
+            };
+            topBar.Controls.Add(_statusDot, 3, 0);
+
+            _lblSerialStatus = new Label
+            {
+                Text = "Порт не підключено",
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Dock = DockStyle.Fill,
+                ForeColor = DangerRed,
+                Margin = new Padding(2, 0, 10, 0)
+            };
+            topBar.Controls.Add(_lblSerialStatus, 4, 0);
+
+            _btnResetSession = CreateSecondaryButton("Скинути сеанс");
+            _btnResetSession.Click += BtnResetSession_Click;
+            topBar.Controls.Add(_btnResetSession, 5, 0);
+
+            return barCard;
+        }
+
+        // =========================================================================
+        // ВКЛАДКА 1: МОНІТОРИНГ
+        // =========================================================================
+
+        private TabPage BuildMonitorTab()
+        {
+            TabPage tab = new TabPage("Моніторинг")
+            {
+                BackColor = BgCanvas,
+                Padding = new Padding(8)
+            };
+
+            TableLayoutPanel mainGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = BgCanvas
+            };
+            mainGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            mainGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            tab.Controls.Add(mainGrid);
+
+            TableLayoutPanel cardsGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 1,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+            cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+            cardsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34F));
+            cardsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            mainGrid.Controls.Add(cardsGrid, 0, 0);
+
+            cardsGrid.Controls.Add(CreateMetricCard("CPU", out _lblCpuTemp, out _barCpuLoad, out _lblCpuLoad, out _lblCpuExtra), 0, 0);
+            cardsGrid.Controls.Add(CreateMetricCard("GPU", out _lblGpuTemp, out _barGpuLoad, out _lblGpuLoad, out _lblGpuExtra), 1, 0);
+            cardsGrid.Controls.Add(CreateMetricCard("RAM", out _lblRamUsage, out _barRamLoad, out _lblRamDetail, out _lblRamExtra), 2, 0);
+
+            TableLayoutPanel bodyColumns = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0)
+            };
+            bodyColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            bodyColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            bodyColumns.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            mainGrid.Controls.Add(bodyColumns, 0, 1);
+
+            bodyColumns.Controls.Add(BuildMonitorLeftColumn(), 0, 0);
+            bodyColumns.Controls.Add(BuildMonitorRightColumn(), 1, 0);
+
+            return tab;
+        }
+
+        private Control BuildMonitorLeftColumn()
+        {
+            TableLayoutPanel col = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Margin = new Padding(0, 0, 5, 0)
+            };
+            col.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            col.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            col.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            _btnStart = CreatePrimaryButton("Почати моніторинг заліза", AccentBlue);
+            _btnStart.Dock = DockStyle.Fill;
+            _btnStart.Padding = new Padding(12, 8, 12, 8);
+            _btnStart.Margin = new Padding(0, 0, 0, 8);
+            _btnStart.Click += BtnStart_Click;
+            col.Controls.Add(_btnStart, 0, 0);
+
+            Panel netCard = CreateAutoCard();
+            netCard.Margin = new Padding(0, 0, 0, 8);
+            netCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel netLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            netLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            netLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            netCard.Controls.Add(netLayout);
+
+            Label lblNetTitle = CreateSectionTitle("Мережа та ігровий сервер");
+            netLayout.Controls.Add(lblNetTitle, 0, 0);
+
+            _txtNetwork = new TextBox
+            {
+                Multiline = true,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = BgCard,
+                ForeColor = TextPrimary,
+                Dock = DockStyle.Fill,
+                Height = 42,
+                Margin = new Padding(0),
+                Text = "Очікування мережевої активності..."
+            };
+            netLayout.Controls.Add(_txtNetwork, 0, 1);
+            col.Controls.Add(netCard, 0, 1);
+
+            Panel powerCard = CreateFillCard();
+            powerCard.Margin = new Padding(0);
+            powerCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel powerWrapper = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            powerWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            powerWrapper.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            powerCard.Controls.Add(powerWrapper);
+
+            Label lblPowerTitle = CreateSectionTitle("Керування живленням ПК");
+            powerWrapper.Controls.Add(lblPowerTitle, 0, 0);
+
+            TableLayoutPanel powerGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 2,
+                Margin = new Padding(0)
+            };
+            powerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            powerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            powerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            powerGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+
+            Button btnLock = CreatePowerGridButton("Блокувати");
+            btnLock.Click += BtnLock_Click;
+            powerGrid.Controls.Add(btnLock, 0, 0);
+
+            Button btnScreenOff = CreatePowerGridButton("Вимк. екран");
+            btnScreenOff.Click += BtnScreenOff_Click;
+            powerGrid.Controls.Add(btnScreenOff, 1, 0);
+
+            Button btnSleep = CreatePowerGridButton("Сон");
+            btnSleep.Click += BtnSleep_Click;
+            powerGrid.Controls.Add(btnSleep, 0, 1);
+
+            Button btnShutdown = CreatePowerGridButton("Вимкнути");
+            btnShutdown.ForeColor = DangerRed;
+            btnShutdown.Click += BtnShutdown_Click;
+            powerGrid.Controls.Add(btnShutdown, 1, 1);
+
+            powerWrapper.Controls.Add(powerGrid, 0, 1);
+            col.Controls.Add(powerCard, 0, 2);
+
+            return col;
+        }
+
+        private Control BuildMonitorRightColumn()
+        {
+            Panel procCard = CreateFillCard();
+            procCard.Margin = new Padding(5, 0, 0, 0);
+            procCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel procLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            procLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            procLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            procCard.Controls.Add(procLayout);
+
+            TableLayoutPanel procHeaderRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            procHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            procHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            Label lblProcTitle = new Label
+            {
+                Text = "Топ-5 процесів (ОЗП)",
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left
+            };
+            procHeaderRow.Controls.Add(lblProcTitle, 0, 0);
+
+            _btnRefreshProcs = CreateSecondaryButton("Оновити");
+            _btnRefreshProcs.Padding = new Padding(10, 4, 10, 4);
+            _btnRefreshProcs.Click += BtnRefreshProcs_Click;
+            procHeaderRow.Controls.Add(_btnRefreshProcs, 1, 0);
+
+            procLayout.Controls.Add(procHeaderRow, 0, 0);
+
+            _lvTasks = new ListView
+            {
+                View = View.Details,
+                HeaderStyle = ColumnHeaderStyle.None,
+                FullRowSelect = false,
+                GridLines = false,
+                BorderStyle = BorderStyle.None,
+                BackColor = BgSubtle,
+                ForeColor = TextPrimary,
+                Dock = DockStyle.Fill,
+                Scrollable = false,
+                Font = new Font("Segoe UI", 9.5F, FontStyle.Regular)
+            };
+            _lvTasks.Columns.Add("#", 26, HorizontalAlignment.Left);
+            _lvTasks.Columns.Add("Процес", 220, HorizontalAlignment.Left);
+            _lvTasks.Columns.Add("ОЗП", 88, HorizontalAlignment.Right);
+            _lvTasks.Resize += LvTasks_Resize;
+
+            SetTasksPlaceholder("Натисніть «Оновити» для перегляду процесів.");
+            procLayout.Controls.Add(_lvTasks, 0, 1);
+
+            return procCard;
+        }
+
+        private void LvTasks_Resize(object? sender, EventArgs e)
+        {
+            if (_lvTasks.Columns.Count < 3)
+            {
+                return;
             }
-            stressBox.Controls.Add(stressButtons);
 
-            _btnStressCpu = CreateStressButton("Тест CPU", Color.MediumSeaGreen);
-            _btnStressCpu.Click += new EventHandler(BtnStressCpu_Click);
-            stressButtons.Controls.Add(_btnStressCpu, 0, 0);
+            int avail = _lvTasks.ClientSize.Width - _lvTasks.Columns[0].Width - _lvTasks.Columns[2].Width - 4;
+            if (avail > 60)
+            {
+                _lvTasks.Columns[1].Width = avail;
+            }
+        }
 
-            _btnStressGpu = CreateStressButton("Тест GPU", Color.MediumSeaGreen);
-            _btnStressGpu.Click += new EventHandler(BtnStressGpu_Click);
-            stressButtons.Controls.Add(_btnStressGpu, 1, 0);
+        private void SetTasksPlaceholder(string text)
+        {
+            _lvTasks.BeginUpdate();
+            _lvTasks.Items.Clear();
+            ListViewItem item = new ListViewItem(string.Empty);
+            item.SubItems.Add(text);
+            item.SubItems.Add(string.Empty);
+            _lvTasks.Items.Add(item);
+            _lvTasks.EndUpdate();
+        }
 
-            _btnStressRam = CreateStressButton("Тест RAM", Color.MediumSeaGreen);
-            _btnStressRam.Click += new EventHandler(BtnStressRam_Click);
-            stressButtons.Controls.Add(_btnStressRam, 2, 0);
+        // =========================================================================
+        // ВКЛАДКА 2: ЗВУК І МЕДІА
+        // =========================================================================
 
-            _btnStressAll = CreateStressButton("Усе одразу", Color.DarkOrange);
-            _btnStressAll.Click += new EventHandler(BtnStressAll_Click);
-            stressButtons.Controls.Add(_btnStressAll, 3, 0);
+        private TabPage BuildMediaAudioTab()
+        {
+            TabPage tab = new TabPage("Звук і медіа")
+            {
+                BackColor = BgCanvas,
+                Padding = new Padding(8)
+            };
 
-            _btnStressStop = CreateStressButton("Зупинити все", Color.Firebrick);
-            _btnStressStop.BackColor = Color.Firebrick;
-            _btnStressStop.ForeColor = Color.White;
-            _btnStressStop.Click += new EventHandler(BtnStressStop_Click);
-            stressButtons.Controls.Add(_btnStressStop, 4, 0);
+            TableLayoutPanel layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            tab.Controls.Add(layout);
 
-            // Наявні панелі керування — у прокручуваному контейнері.
-            _monitorContent = new Panel();
-            _monitorContent.Dock = DockStyle.Fill;
-            _monitorContent.AutoScroll = true;
-            // Стара верстка має фіксований полотно 1200x990; на меншому
-            // вікні з'являться смуги прокрутки замість обрізаних кнопок.
-            _monitorContent.AutoScrollMinSize = new Size(1200, 990);
-            _monitorContent.Margin = new Padding(0);
-            monitorLayout.Controls.Add(_monitorContent, 0, 2);
-            _tabs.TabPages.Add(tabMonitor);
+            TableLayoutPanel topRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            topRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            topRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            topRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.Controls.Add(topRow, 0, 0);
 
-            TabPage tabGraphs = new TabPage("Графіки");
-            tabGraphs.Padding = new Padding(4);
+            Panel mediaCard = CreateAutoCard();
+            mediaCard.Margin = new Padding(0, 0, 5, 0);
+            mediaCard.Padding = new Padding(12, 10, 12, 10);
 
-            TableLayoutPanel chartLayout = new TableLayoutPanel();
-            chartLayout.Dock = DockStyle.Fill;
-            chartLayout.ColumnCount = 1;
-            chartLayout.RowCount = 2;
-            chartLayout.Padding = new Padding(8);
+            TableLayoutPanel mediaLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 3
+            };
+            mediaLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72F));
+            mediaLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            mediaLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            mediaLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            mediaLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+            mediaCard.Controls.Add(mediaLayout);
+
+            Label lblMediaHeader = CreateSectionTitle("Мультимедіа");
+            mediaLayout.Controls.Add(lblMediaHeader, 0, 0);
+            mediaLayout.SetColumnSpan(lblMediaHeader, 2);
+
+            _picAlbumArt = new PictureBox
+            {
+                Size = new Size(60, 60),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BorderStyle = BorderStyle.None,
+                BackColor = BgSubtle,
+                Margin = new Padding(0, 0, 10, 8)
+            };
+            mediaLayout.Controls.Add(_picAlbumArt, 0, 1);
+
+            TableLayoutPanel trackTextPanel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 2,
+                Margin = new Padding(0, 4, 0, 0)
+            };
+            trackTextPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            trackTextPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            _lblTrackTitle = new Label
+            {
+                Text = "Трек не відтворюється",
+                Font = new Font("Segoe UI", 10F, FontStyle.Bold),
+                AutoEllipsis = true,
+                Dock = DockStyle.Fill,
+                Height = 22,
+                Margin = new Padding(0, 0, 0, 2)
+            };
+            trackTextPanel.Controls.Add(_lblTrackTitle, 0, 0);
+
+            _lblTrackArtist = new Label
+            {
+                Text = "Немає активного медіа",
+                ForeColor = TextSecondary,
+                AutoEllipsis = true,
+                Dock = DockStyle.Fill,
+                Height = 20,
+                Margin = new Padding(0)
+            };
+            trackTextPanel.Controls.Add(_lblTrackArtist, 0, 1);
+
+            mediaLayout.Controls.Add(trackTextPanel, 1, 1);
+
+            TableLayoutPanel mediaBtns = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 3,
+                RowCount = 1,
+                Margin = new Padding(0, 2, 0, 0)
+            };
+            mediaBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+            mediaBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34F));
+            mediaBtns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33F));
+            mediaBtns.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            mediaLayout.SetColumnSpan(mediaBtns, 2);
+
+            Button btnPrev = CreateCompactGridButton("⏮ Назад");
+            btnPrev.Click += BtnPrev_Click;
+            mediaBtns.Controls.Add(btnPrev, 0, 0);
+
+            Button btnPlay = CreateCompactGridButton("⏯ Пауза");
+            btnPlay.Click += BtnPlay_Click;
+            mediaBtns.Controls.Add(btnPlay, 1, 0);
+
+            Button btnNext = CreateCompactGridButton("Далі ⏭");
+            btnNext.Click += BtnNext_Click;
+            mediaBtns.Controls.Add(btnNext, 2, 0);
+
+            mediaLayout.Controls.Add(mediaBtns, 0, 2);
+            topRow.Controls.Add(mediaCard, 0, 0);
+
+            Panel slidersCard = CreateAutoCard();
+            slidersCard.Margin = new Padding(5, 0, 0, 0);
+            slidersCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel slidersWrapper = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            slidersWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            slidersWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            slidersCard.Controls.Add(slidersWrapper);
+
+            Label lblSlidersHeader = CreateSectionTitle("Екран і головний звук");
+            slidersWrapper.Controls.Add(lblSlidersHeader, 0, 0);
+
+            TableLayoutPanel slidersGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 3
+            };
+            slidersGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            slidersGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            slidersGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 46F));
+            slidersGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
+            slidersGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
+            slidersGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            Label lblBright = new Label
+            {
+                Text = "Яскравість:",
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(0, 0, 10, 4)
+            };
+            slidersGrid.Controls.Add(lblBright, 0, 0);
+
+            _tbBrightness = new TrackBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                TickFrequency = 10,
+                TickStyle = TickStyle.None,
+                AutoSize = false,
+                Height = 28,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 4, 4, 0)
+            };
+            _tbBrightness.Scroll += TbBrightness_Scroll;
+            slidersGrid.Controls.Add(_tbBrightness, 1, 0);
+
+            _lblBrightnessVal = new Label
+            {
+                Text = "—",
+                AutoSize = true,
+                Anchor = AnchorStyles.Right,
+                ForeColor = TextSecondary,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            slidersGrid.Controls.Add(_lblBrightnessVal, 2, 0);
+
+            Label lblVol = new Label
+            {
+                Text = "Гучність:",
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Margin = new Padding(0, 0, 10, 4)
+            };
+            slidersGrid.Controls.Add(lblVol, 0, 1);
+
+            _tbVolume = new TrackBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                TickFrequency = 10,
+                TickStyle = TickStyle.None,
+                AutoSize = false,
+                Height = 28,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 4, 4, 0)
+            };
+            _tbVolume.Scroll += TbVolume_Scroll;
+            slidersGrid.Controls.Add(_tbVolume, 1, 1);
+
+            _lblVolumeVal = new Label
+            {
+                Text = "—",
+                AutoSize = true,
+                Anchor = AnchorStyles.Right,
+                ForeColor = TextSecondary,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            slidersGrid.Controls.Add(_lblVolumeVal, 2, 1);
+
+            FlowLayoutPanel muteRow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = true,
+                Margin = new Padding(0, 8, 0, 0)
+            };
+            slidersGrid.SetColumnSpan(muteRow, 3);
+
+            _chkMute = new CheckBox
+            {
+                Text = "Вимкнути звук",
+                AutoSize = true,
+                Margin = new Padding(0, 0, 20, 0)
+            };
+            _chkMute.CheckedChanged += ChkMute_CheckedChanged;
+            muteRow.Controls.Add(_chkMute);
+
+            _chkMicMute = new CheckBox
+            {
+                Text = "Вимкнути мікрофон",
+                AutoSize = true,
+                Margin = new Padding(0)
+            };
+            _chkMicMute.CheckedChanged += ChkMicMute_CheckedChanged;
+            muteRow.Controls.Add(_chkMicMute);
+
+            slidersGrid.Controls.Add(muteRow, 0, 2);
+            slidersWrapper.Controls.Add(slidersGrid, 0, 1);
+            topRow.Controls.Add(slidersCard, 1, 0);
+
+            Panel appsCard = CreateFillCard();
+            appsCard.Margin = new Padding(0);
+            appsCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel appsLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            appsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            appsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            appsCard.Controls.Add(appsLayout);
+
+            Label lblAppsHeader = CreateSectionTitle("Гучність запущених програм");
+            appsLayout.Controls.Add(lblAppsHeader, 0, 0);
+
+            _pnlApps = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoScroll = true,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                BackColor = BgSubtle,
+                Padding = new Padding(6)
+            };
+            _pnlApps.Resize += PnlApps_Resize;
+            appsLayout.Controls.Add(_pnlApps, 0, 1);
+
+            layout.Controls.Add(appsCard, 0, 1);
+            return tab;
+        }
+
+        // =========================================================================
+        // ВКЛАДКА 3: ГРАФІКИ
+        // =========================================================================
+
+        private TabPage BuildGraphsTab()
+        {
+            TabPage tabGraphs = new TabPage("Графіки")
+            {
+                BackColor = BgCanvas,
+                Padding = new Padding(8)
+            };
+
+            TableLayoutPanel chartLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
             chartLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
             chartLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
             tabGraphs.Controls.Add(chartLayout);
 
-            _tempChart = new LineChartControl();
-            _tempChart.Dock = DockStyle.Fill;
-            _tempChart.Margin = new Padding(4);
-            _tempChart.Title = "Температура CPU і GPU, °C";
-            _tempChart.YMin = 0;
-            _tempChart.YMax = 100;
-            _tempChart.YStep = 20;
-            _tempChart.Capacity = SessionStats.DefaultHistoryCapacity;
-            _tempChart.AddSeries("CPU", Color.OrangeRed, true);
-            _tempChart.AddSeries("GPU", Color.DodgerBlue, true);
-            chartLayout.Controls.Add(_tempChart, 0, 0);
+            Panel tempCard = CreateFillCard();
+            tempCard.Margin = new Padding(0, 0, 0, 6);
+            tempCard.Padding = new Padding(10, 8, 10, 8);
 
-            _loadChart = new LineChartControl();
-            _loadChart.Dock = DockStyle.Fill;
-            _loadChart.Margin = new Padding(4);
-            _loadChart.Title = "Навантаження CPU, GPU і RAM, %";
-            _loadChart.YMin = 0;
-            _loadChart.YMax = 100;
-            _loadChart.YStep = 20;
-            _loadChart.Capacity = SessionStats.DefaultHistoryCapacity;
-            _loadChart.AddSeries("CPU", Color.OrangeRed);
-            _loadChart.AddSeries("GPU", Color.DodgerBlue);
-            _loadChart.AddSeries("RAM", Color.MediumSeaGreen);
-            chartLayout.Controls.Add(_loadChart, 0, 1);
+            TableLayoutPanel tempBox = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            tempBox.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            tempBox.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            tempCard.Controls.Add(tempBox);
 
-            _tabs.TabPages.Add(tabGraphs);
+            tempBox.Controls.Add(BuildTempChartHeader(), 0, 0);
 
-            TabPage tabSession = new TabPage("Зведення сеансу");
-            tabSession.Padding = new Padding(4);
+            _tempChart = new LineChartControl
+            {
+                Dock = DockStyle.Fill,
+                Title = string.Empty,
+                UnitSuffix = " °C",
+                YMin = 0,
+                YMax = 100,
+                YStep = 20,
+                Capacity = SessionStats.DefaultHistoryCapacity
+            };
+            _tempChart.AddSeries("CPU", ColorSeriesCpu, true);
+            _tempChart.AddSeries("GPU", ColorSeriesGpu, true);
+            tempBox.Controls.Add(_tempChart, 0, 1);
+            chartLayout.Controls.Add(tempCard, 0, 0);
 
-            TableLayoutPanel summaryLayout = new TableLayoutPanel();
-            summaryLayout.Dock = DockStyle.Fill;
-            summaryLayout.ColumnCount = 1;
-            summaryLayout.RowCount = 2;
-            summaryLayout.Padding = new Padding(8);
-            summaryLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            summaryLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 64F));
-            tabSession.Controls.Add(summaryLayout);
+            Panel loadCard = CreateFillCard();
+            loadCard.Margin = new Padding(0);
+            loadCard.Padding = new Padding(10, 8, 10, 8);
 
-            GroupBox summaryBox = new GroupBox();
-            summaryBox.Text = "Показники сеансу";
-            summaryBox.Dock = DockStyle.Fill;
-            summaryBox.Margin = new Padding(0, 0, 0, 8);
-            summaryBox.Padding = new Padding(14, 10, 14, 10);
-            summaryLayout.Controls.Add(summaryBox, 0, 0);
+            TableLayoutPanel loadBox = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            loadBox.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            loadBox.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            loadCard.Controls.Add(loadBox);
 
-            TableLayoutPanel summaryGrid = new TableLayoutPanel();
-            summaryGrid.Dock = DockStyle.Fill;
-            summaryGrid.ColumnCount = 2;
-            summaryGrid.RowCount = 8;
-            summaryGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62F));
-            summaryGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38F));
+            loadBox.Controls.Add(BuildLoadChartHeader(), 0, 0);
+
+            _loadChart = new LineChartControl
+            {
+                Dock = DockStyle.Fill,
+                Title = string.Empty,
+                UnitSuffix = "%",
+                YMin = 0,
+                YMax = 100,
+                YStep = 20,
+                Capacity = SessionStats.DefaultHistoryCapacity
+            };
+            _loadChart.AddSeries("CPU", ColorSeriesCpu, true);
+            _loadChart.AddSeries("GPU", ColorSeriesGpu, true);
+            _loadChart.AddSeries("RAM", ColorSeriesRam, true);
+            loadBox.Controls.Add(_loadChart, 0, 1);
+            chartLayout.Controls.Add(loadCard, 0, 1);
+
+            return tabGraphs;
+        }
+
+        private Control BuildTempChartHeader()
+        {
+            TableLayoutPanel header = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            Label lblTitle = new Label
+            {
+                Text = "Температура CPU і GPU",
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left
+            };
+            header.Controls.Add(lblTitle, 0, 0);
+
+            FlowLayoutPanel statsRow = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                Anchor = AnchorStyles.Right,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0)
+            };
+
+            _lblTempCpuStat = CreateColoredStatLabel("CPU: —", ColorSeriesCpu);
+            _lblTempGpuStat = CreateColoredStatLabel("GPU: —", ColorSeriesGpu);
+
+            statsRow.Controls.Add(_lblTempCpuStat);
+            statsRow.Controls.Add(CreateStatSeparator());
+            statsRow.Controls.Add(_lblTempGpuStat);
+
+            header.Controls.Add(statsRow, 1, 0);
+            return header;
+        }
+
+        private Control BuildLoadChartHeader()
+        {
+            TableLayoutPanel header = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                Margin = new Padding(0, 0, 0, 4)
+            };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            Label lblTitle = new Label
+            {
+                Text = "Навантаження CPU, GPU і RAM",
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left
+            };
+            header.Controls.Add(lblTitle, 0, 0);
+
+            FlowLayoutPanel statsRow = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                Anchor = AnchorStyles.Right,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0)
+            };
+
+            _lblLoadCpuStat = CreateColoredStatLabel("CPU: —", ColorSeriesCpu);
+            _lblLoadGpuStat = CreateColoredStatLabel("GPU: —", ColorSeriesGpu);
+            _lblLoadRamStat = CreateColoredStatLabel("RAM: —", ColorSeriesRam);
+
+            statsRow.Controls.Add(_lblLoadCpuStat);
+            statsRow.Controls.Add(CreateStatSeparator());
+            statsRow.Controls.Add(_lblLoadGpuStat);
+            statsRow.Controls.Add(CreateStatSeparator());
+            statsRow.Controls.Add(_lblLoadRamStat);
+
+            header.Controls.Add(statsRow, 1, 0);
+            return header;
+        }
+
+        private Label CreateColoredStatLabel(string text, Color color)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = color,
+                AutoSize = true,
+                Margin = new Padding(0)
+            };
+        }
+
+        private Label CreateStatSeparator()
+        {
+            return new Label
+            {
+                Text = "  •  ",
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                AutoSize = true,
+                Margin = new Padding(0)
+            };
+        }
+
+        // =========================================================================
+        // ВКЛАДКА 4: СТРЕС-ТЕСТ І ЗВЕДЕННЯ СЕАНСУ
+        // =========================================================================
+
+        private TabPage BuildStressAndSessionTab()
+        {
+            TabPage tab = new TabPage("Стрес-тест і сеанс")
+            {
+                BackColor = BgCanvas,
+                Padding = new Padding(8)
+            };
+
+            TableLayoutPanel layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            tab.Controls.Add(layout);
+
+            Panel stressCard = CreateAutoCard();
+            stressCard.Margin = new Padding(0, 0, 0, 8);
+            stressCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel stressWrapper = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 3
+            };
+            stressWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stressWrapper.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
+            stressWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stressCard.Controls.Add(stressWrapper);
+
+            Label lblStressHeader = CreateSectionTitle("Навантажувальне тестування");
+            stressWrapper.Controls.Add(lblStressHeader, 0, 0);
+
+            TableLayoutPanel stressButtons = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 5,
+                RowCount = 1,
+                Margin = new Padding(0)
+            };
+            for (int i = 0; i < 5; i++)
+            {
+                stressButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20F));
+            }
+            stressButtons.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            _btnStressCpu = CreateStressButton("Тест CPU", Color.MediumSeaGreen);
+            _btnStressCpu.Click += BtnStressCpu_Click;
+            stressButtons.Controls.Add(_btnStressCpu, 0, 0);
+
+            _btnStressGpu = CreateStressButton("Тест GPU", Color.MediumSeaGreen);
+            _btnStressGpu.Click += BtnStressGpu_Click;
+            stressButtons.Controls.Add(_btnStressGpu, 1, 0);
+
+            _btnStressRam = CreateStressButton("Тест RAM", Color.MediumSeaGreen);
+            _btnStressRam.Click += BtnStressRam_Click;
+            stressButtons.Controls.Add(_btnStressRam, 2, 0);
+
+            _btnStressAll = CreateStressButton("Усе одразу", Color.DarkOrange);
+            _btnStressAll.Click += BtnStressAll_Click;
+            stressButtons.Controls.Add(_btnStressAll, 3, 0);
+
+            _btnStressStop = CreateStressButton("Зупинити все", DangerRed);
+            _btnStressStop.BackColor = DangerRed;
+            _btnStressStop.ForeColor = Color.White;
+            _btnStressStop.Click += BtnStressStop_Click;
+            stressButtons.Controls.Add(_btnStressStop, 4, 0);
+
+            stressWrapper.Controls.Add(stressButtons, 0, 1);
+
+            _lblStressLiveInfo = new Label
+            {
+                Text = "Готово до тестування · Повторне натискання вимикає тест",
+                AutoEllipsis = true,
+                Dock = DockStyle.Fill,
+                Height = 20,
+                ForeColor = TextSecondary,
+                Margin = new Padding(4, 6, 4, 0)
+            };
+            stressWrapper.Controls.Add(_lblStressLiveInfo, 0, 2);
+
+            layout.Controls.Add(stressCard, 0, 0);
+
+            Panel summaryCard = CreateFillCard();
+            summaryCard.Margin = new Padding(0);
+            summaryCard.Padding = new Padding(12, 10, 12, 10);
+
+            TableLayoutPanel summaryWrapper = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3
+            };
+            summaryWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            summaryWrapper.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            summaryWrapper.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            summaryCard.Controls.Add(summaryWrapper);
+
+            Label lblSummaryTitle = CreateSectionTitle("Показники поточного сеансу");
+            summaryWrapper.Controls.Add(lblSummaryTitle, 0, 0);
+
+            TableLayoutPanel summaryGrid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 8
+            };
+            summaryGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 65F));
+            summaryGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35F));
             for (int i = 0; i < 8; i++)
             {
                 summaryGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 12.5F));
             }
-            summaryBox.Controls.Add(summaryGrid);
+            summaryWrapper.Controls.Add(summaryGrid, 0, 1);
 
             _lblSessionTime = AddSummaryRow(summaryGrid, 0, "Тривалість сеансу");
             _lblSessionPeakCpu = AddSummaryRow(summaryGrid, 1, "Пік температури CPU");
@@ -622,343 +1392,344 @@ namespace WorkstationControlServer
             _lblSessionPeakRam = AddSummaryRow(summaryGrid, 6, "Пік використання RAM");
             _lblSessionSamples = AddSummaryRow(summaryGrid, 7, "Кількість замірів");
 
-            FlowLayoutPanel summaryButtons = new FlowLayoutPanel();
-            summaryButtons.Dock = DockStyle.Fill;
-            summaryButtons.FlowDirection = FlowDirection.RightToLeft;
-            summaryButtons.WrapContents = false;
-            summaryButtons.Padding = new Padding(0, 6, 0, 0);
-            summaryLayout.Controls.Add(summaryButtons, 0, 1);
+            FlowLayoutPanel footer = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                Margin = new Padding(0, 8, 0, 0)
+            };
+            summaryWrapper.Controls.Add(footer, 0, 2);
 
-            _btnSaveReport = new Button();
-            _btnSaveReport.Text = "Зберегти звіт (.CSV / .TXT)";
-            _btnSaveReport.AutoSize = true;
-            _btnSaveReport.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            _btnSaveReport.Padding = new Padding(14, 7, 14, 7);
-            _btnSaveReport.Click += new EventHandler(BtnSaveReport_Click);
-            summaryButtons.Controls.Add(_btnSaveReport);
+            _btnSaveReport = CreatePrimaryButton("Зберегти звіт (.CSV / .TXT)", AccentBlue);
+            _btnSaveReport.Click += BtnSaveReport_Click;
+            footer.Controls.Add(_btnSaveReport);
 
-            _tabs.TabPages.Add(tabSession);
-            _tabs.SelectedIndexChanged += new EventHandler(Tabs_SelectedIndexChanged);
-
-            _btnStart = new Button();
-            _btnStart.Text = "Почати моніторинг заліза";
-            _btnStart.Top = 20;
-            _btnStart.Left = 20;
-            _btnStart.Width = 1140;
-            _btnStart.Height = 50;
-            _btnStart.Click += new EventHandler(BtnStart_Click);
-            _monitorContent.Controls.Add(_btnStart);
-
-            // ================= ЛІВА КОЛОНКА =================
-
-            _txtTasks = new TextBox();
-            _txtTasks.Multiline = true;
-            _txtTasks.Top = 90;
-            _txtTasks.Left = 20;
-            _txtTasks.Width = 550;
-            _txtTasks.Height = 150;
-            _txtTasks.ReadOnly = true;
-            _txtTasks.Text = "Натисніть «Оновити процеси» для списку.";
-            _monitorContent.Controls.Add(_txtTasks);
-
-            // Список процесів більше не опитується у фоні (це перебір усіх
-            // процесів системи щосекунди), тому оновлення — вручну.
-            _btnRefreshProcs = new Button();
-            _btnRefreshProcs.Text = "Оновити процеси";
-            _btnRefreshProcs.Top = 244;
-            _btnRefreshProcs.Left = 20;
-            _btnRefreshProcs.Width = 200;
-            _btnRefreshProcs.Height = 32;
-            _btnRefreshProcs.Click += new EventHandler(BtnRefreshProcs_Click);
-            _monitorContent.Controls.Add(_btnRefreshProcs);
-
-            Button btnLock = new Button() { Text = "Блокувати", Top = 278, Left = 20, Width = 130, Height = 42 };
-            btnLock.Click += new EventHandler(BtnLock_Click);
-            _monitorContent.Controls.Add(btnLock);
-
-            Button btnScreenOff = new Button() { Text = "Вимк. Екран", Top = 278, Left = 160, Width = 130, Height = 42 };
-            btnScreenOff.Click += new EventHandler(BtnScreenOff_Click);
-            _monitorContent.Controls.Add(btnScreenOff);
-
-            Button btnSleep = new Button() { Text = "Сон", Top = 278, Left = 300, Width = 130, Height = 42 };
-            btnSleep.Click += new EventHandler(BtnSleep_Click);
-            _monitorContent.Controls.Add(btnSleep);
-
-            Button btnShutdown = new Button() { Text = "Вимкнути", Top = 278, Left = 440, Width = 130, Height = 42 };
-            btnShutdown.Click += new EventHandler(BtnShutdown_Click);
-            _monitorContent.Controls.Add(btnShutdown);
-
-            Label lblBrightness = new Label();
-            lblBrightness.Text = "Яскравість екрану:";
-            lblBrightness.Top = 330;
-            lblBrightness.Left = 20;
-            lblBrightness.Width = 160;
-            lblBrightness.Height = 28;
-            _monitorContent.Controls.Add(lblBrightness);
-
-            _tbBrightness = new TrackBar();
-            _tbBrightness.Minimum = 0;
-            _tbBrightness.Maximum = 100;
-            _tbBrightness.TickFrequency = 10;
-            _tbBrightness.Top = 325;
-            _tbBrightness.Left = 180;
-            _tbBrightness.Width = 390;
-            _tbBrightness.Height = 45;
-            _tbBrightness.Scroll += new EventHandler(TbBrightness_Scroll);
-            _monitorContent.Controls.Add(_tbBrightness);
-
-            Label lblSys = new Label();
-            lblSys.Text = "Головний звук:";
-            lblSys.Top = 378;
-            lblSys.Left = 20;
-            lblSys.Width = 140;
-            lblSys.Height = 28;
-            _monitorContent.Controls.Add(lblSys);
-
-            _tbVolume = new TrackBar();
-            _tbVolume.Minimum = 0;
-            _tbVolume.Maximum = 100;
-            _tbVolume.TickFrequency = 10;
-            _tbVolume.Top = 373;
-            _tbVolume.Left = 160;
-            _tbVolume.Width = 230;
-            _tbVolume.Height = 45;
-            _tbVolume.Scroll += new EventHandler(TbVolume_Scroll);
-            _monitorContent.Controls.Add(_tbVolume);
-
-            _chkMute = new CheckBox();
-            _chkMute.Text = "Mute";
-            _chkMute.Top = 380;
-            _chkMute.Left = 400;
-            _chkMute.Width = 80;
-            _chkMute.Height = 28;
-            _chkMute.CheckedChanged += new EventHandler(ChkMute_CheckedChanged);
-            _monitorContent.Controls.Add(_chkMute);
-
-            _chkMicMute = new CheckBox();
-            _chkMicMute.Text = "Mic Mute";
-            _chkMicMute.Top = 380;
-            _chkMicMute.Left = 480;
-            _chkMicMute.Width = 100;
-            _chkMicMute.Height = 28;
-            _chkMicMute.CheckedChanged += new EventHandler(ChkMicMute_CheckedChanged);
-            _monitorContent.Controls.Add(_chkMicMute);
-
-            // Нижній ряд медіа: має закінчуватися вище панелі завдань Windows.
-            Button btnPrev = new Button() { Text = "⏪ Попередня", Top = 430, Left = 20, Width = 150, Height = 42 };
-            btnPrev.Click += new EventHandler(BtnPrev_Click);
-            _monitorContent.Controls.Add(btnPrev);
-
-            Button btnPlay = new Button() { Text = "⏯ Play / Pause", Top = 430, Left = 190, Width = 200, Height = 42 };
-            btnPlay.Click += new EventHandler(BtnPlay_Click);
-            _monitorContent.Controls.Add(btnPlay);
-
-            Button btnNext = new Button() { Text = "Наступна ⏩", Top = 430, Left = 410, Width = 160, Height = 42 };
-            btnNext.Click += new EventHandler(BtnNext_Click);
-            _monitorContent.Controls.Add(btnNext);
-
-            // ================= ПРАВА КОЛОНКА =================
-
-            _txtNetwork = new TextBox();
-            _txtNetwork.Multiline = true;
-            _txtNetwork.Top = 90;
-            _txtNetwork.Left = 590;
-            _txtNetwork.Width = 570;
-            _txtNetwork.Height = 160;
-            _txtNetwork.ReadOnly = true;
-            _txtNetwork.Text = "Очікування мережевої активності...";
-            _txtNetwork.TextAlign = HorizontalAlignment.Center;
-            _monitorContent.Controls.Add(_txtNetwork);
-
-            _picAlbumArt = new PictureBox();
-            _picAlbumArt.Top = 265;
-            _picAlbumArt.Left = 590;
-            _picAlbumArt.Width = 80;
-            _picAlbumArt.Height = 80;
-            _picAlbumArt.SizeMode = PictureBoxSizeMode.Zoom;
-            _picAlbumArt.BorderStyle = BorderStyle.FixedSingle;
-            _monitorContent.Controls.Add(_picAlbumArt);
-
-            _lblTrackTitle = new Label();
-            _lblTrackTitle.Text = "Трек не відтворюється";
-            _lblTrackTitle.Top = 264;
-            _lblTrackTitle.Left = 685;
-            _lblTrackTitle.Width = 475;
-            _lblTrackTitle.Height = 28;
-            _lblTrackTitle.AutoEllipsis = true;
-            _monitorContent.Controls.Add(_lblTrackTitle);
-
-            _lblTrackArtist = new Label();
-            _lblTrackArtist.Text = string.Empty;
-            _lblTrackArtist.Top = 298;
-            _lblTrackArtist.Left = 685;
-            _lblTrackArtist.Width = 475;
-            _lblTrackArtist.Height = 28;
-            _lblTrackArtist.AutoEllipsis = true;
-            _monitorContent.Controls.Add(_lblTrackArtist);
-
-            Label lblAppsHeader = new Label();
-            lblAppsHeader.Text = "Гучність запущених програм:";
-            lblAppsHeader.Top = 344;
-            lblAppsHeader.Left = 590;
-            lblAppsHeader.Width = 570;
-            lblAppsHeader.Height = 26;
-            _monitorContent.Controls.Add(lblAppsHeader);
-
-            // Висоту зменшено: панель програм більше не з'їдає місце
-            // під нижнім рядом медіа-кнопок.
-            _pnlApps = new FlowLayoutPanel();
-            _pnlApps.Top = 374;
-            _pnlApps.Left = 590;
-            _pnlApps.Width = 570;
-            _pnlApps.Height = 250;
-            _pnlApps.AutoScroll = true;
-            _pnlApps.BorderStyle = BorderStyle.FixedSingle;
-            _monitorContent.Controls.Add(_pnlApps);
-
-            Panel espPanel = new Panel();
-            espPanel.Top = 634;
-            espPanel.Left = 590;
-            espPanel.Width = 570;
-            espPanel.Height = 336;
-            espPanel.BorderStyle = BorderStyle.FixedSingle;
-            espPanel.AutoScroll = true;
-            _monitorContent.Controls.Add(espPanel);
-
-            Label lblEspHeader = new Label();
-            lblEspHeader.Text = "ESP Console";
-            lblEspHeader.Top = 8;
-            lblEspHeader.Left = 10;
-            lblEspHeader.Width = 200;
-            lblEspHeader.Height = 24;
-            lblEspHeader.Font = new Font("Segoe UI", 11F, FontStyle.Bold);
-            espPanel.Controls.Add(lblEspHeader);
-
-            _rtbEspLog = new RichTextBox();
-            _rtbEspLog.Top = 36;
-            _rtbEspLog.Left = 10;
-            _rtbEspLog.Width = 550;
-            _rtbEspLog.Height = 244;
-            _rtbEspLog.ReadOnly = true;
-            _rtbEspLog.BackColor = Color.Black;
-            _rtbEspLog.ForeColor = Color.White;
-            _rtbEspLog.Font = new Font("Consolas", 9F, FontStyle.Regular);
-            _rtbEspLog.WordWrap = false;
-            _rtbEspLog.HideSelection = false;
-            espPanel.Controls.Add(_rtbEspLog);
-
-            _btnLogPause = new Button();
-            _btnLogPause.Text = "Пауза";
-            _btnLogPause.Top = 286;
-            _btnLogPause.Left = 10;
-            _btnLogPause.Width = 110;
-            _btnLogPause.Height = 30;
-            _btnLogPause.Click += new EventHandler(BtnLogPause_Click);
-            espPanel.Controls.Add(_btnLogPause);
-
-            Button btnLogClear = new Button();
-            btnLogClear.Text = "Очистити";
-            btnLogClear.Top = 286;
-            btnLogClear.Left = 128;
-            btnLogClear.Width = 100;
-            btnLogClear.Height = 30;
-            btnLogClear.Click += new EventHandler(BtnLogClear_Click);
-            espPanel.Controls.Add(btnLogClear);
-
-            _txtManual = new TextBox();
-            _txtManual.Top = 286;
-            _txtManual.Left = 236;
-            _txtManual.Width = 210;
-            _txtManual.Height = 30;
-            espPanel.Controls.Add(_txtManual);
-
-            Button btnSend = new Button();
-            btnSend.Text = "Надіслати";
-            btnSend.Top = 285;
-            btnSend.Left = 454;
-            btnSend.Width = 106;
-            btnSend.Height = 32;
-            btnSend.Click += new EventHandler(BtnSend_Click);
-            espPanel.Controls.Add(btnSend);
-
-            // Підсвічування активних кнопок стрес-тестів оновлюємо окремим
-            // таймером: тест може запустити й ESP, не лише форма.
-            _stressUiTimer = new System.Windows.Forms.Timer();
-            _stressUiTimer.Interval = 500;
-            _stressUiTimer.Tick += new EventHandler(StressUiTimer_Tick);
+            layout.Controls.Add(summaryCard, 0, 1);
+            return tab;
         }
 
-        private Panel CreateMetricCard(string title, out Label valueLabel, out ProgressBar bar, out Label detailLabel, out Label extraLabel)
-        {
-            Panel card = new Panel();
-            card.Dock = DockStyle.Fill;
-            card.BorderStyle = BorderStyle.FixedSingle;
-            card.Margin = new Padding(6);
+        // =========================================================================
+        // ВКЛАДКА 5: КОНСОЛЬ ESP
+        // =========================================================================
 
-            TableLayoutPanel layout = new TableLayoutPanel();
-            layout.Dock = DockStyle.Fill;
-            layout.ColumnCount = 1;
-            layout.RowCount = 5;
-            layout.Padding = new Padding(10, 6, 10, 6);
+        private TabPage BuildConsoleTab()
+        {
+            TabPage tab = new TabPage("Консоль ESP")
+            {
+                BackColor = BgCanvas,
+                Padding = new Padding(8)
+            };
+
+            Panel consoleCard = CreateFillCard();
+            consoleCard.Padding = new Padding(12, 10, 12, 10);
+            tab.Controls.Add(consoleCard);
+
+            TableLayoutPanel layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3
+            };
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            consoleCard.Controls.Add(layout);
+
+            Label lblHeader = CreateSectionTitle("Журнал обміну даними з ESP (UART / Serial)");
+            layout.Controls.Add(lblHeader, 0, 0);
+
+            _rtbEspLog = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BackColor = Color.FromArgb(24, 26, 31),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Consolas", 9.5F, FontStyle.Regular),
+                WordWrap = false,
+                HideSelection = false
+            };
+            layout.Controls.Add(_rtbEspLog, 0, 1);
+
+            TableLayoutPanel controlsBar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 1,
+                Margin = new Padding(0, 8, 0, 0)
+            };
+            controlsBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            controlsBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            controlsBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            _btnLogPause = CreateSecondaryButton("Пауза");
+            _btnLogPause.Margin = new Padding(0, 0, 6, 0);
+            _btnLogPause.Click += BtnLogPause_Click;
+            controlsBar.Controls.Add(_btnLogPause, 0, 0);
+
+            Button btnLogClear = CreateSecondaryButton("Очистити");
+            btnLogClear.Margin = new Padding(0, 0, 8, 0);
+            btnLogClear.Click += BtnLogClear_Click;
+            controlsBar.Controls.Add(btnLogClear, 1, 0);
+
+            _txtManual = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                PlaceholderText = "Введіть команду для ESP та натисніть Enter...",
+                Margin = new Padding(0, 3, 0, 3)
+            };
+            _txtManual.KeyDown += TxtManual_KeyDown;
+            controlsBar.Controls.Add(_txtManual, 2, 0);
+
+            layout.Controls.Add(controlsBar, 0, 2);
+            return tab;
+        }
+
+        private void TxtManual_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                SendManualCommand();
+            }
+        }
+
+        private void SendManualCommand()
+        {
+            string line = _txtManual.Text.Trim();
+            if (line.Length == 0)
+            {
+                return;
+            }
+
+            if (!_serial.IsRunning)
+            {
+                AppendEspLog("--- Порт не запущено", DangerRed);
+                return;
+            }
+
+            _serial.SendLine(line, SendPriority.High);
+            _txtManual.Clear();
+        }
+
+        // =========================================================================
+        // ДОПОМІЖНІ ФАБРИКИ ЕЛЕМЕНТІВ
+        // =========================================================================
+
+        private static Panel CreateAutoCard()
+        {
+            return new HairlinePanel
+            {
+                BackColor = BgCard,
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink
+            };
+        }
+
+        private static Panel CreateFillCard()
+        {
+            return new HairlinePanel
+            {
+                BackColor = BgCard,
+                Dock = DockStyle.Fill
+            };
+        }
+
+        private Label CreateSectionTitle(string text)
+        {
+            return new Label
+            {
+                Text = text,
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+        }
+
+        private Button CreatePrimaryButton(string text, Color accent)
+        {
+            Button btn = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Anchor = AnchorStyles.Left | AnchorStyles.Right,
+                Padding = new Padding(12, 6, 12, 6),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = accent,
+                ForeColor = Color.White,
+                Font = new Font(this.Font, FontStyle.Bold),
+                UseVisualStyleBackColor = false,
+                Cursor = Cursors.Hand
+            };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = accent;
+            return btn;
+        }
+
+        private Button CreateSecondaryButton(string text)
+        {
+            Button btn = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Anchor = AnchorStyles.Left | AnchorStyles.Right,
+                Padding = new Padding(11, 5, 11, 5),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgSubtle,
+                ForeColor = TextPrimary,
+                Font = new Font(this.Font, FontStyle.Regular),
+                UseVisualStyleBackColor = false,
+                Cursor = Cursors.Hand
+            };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = BorderHairline;
+            return btn;
+        }
+
+        private Button CreateCompactGridButton(string text)
+        {
+            Button btn = new Button
+            {
+                Text = text,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(3),
+                Padding = new Padding(6, 4, 6, 4),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgSubtle,
+                ForeColor = TextPrimary,
+                Font = new Font(this.Font, FontStyle.Regular),
+                UseVisualStyleBackColor = false,
+                Cursor = Cursors.Hand
+            };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = BorderHairline;
+            return btn;
+        }
+
+        private Button CreatePowerGridButton(string text)
+        {
+            Button btn = new Button
+            {
+                Text = text,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(4),
+                Padding = new Padding(8, 6, 8, 6),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = BgSubtle,
+                ForeColor = TextPrimary,
+                Font = new Font(this.Font.FontFamily, 10.5F, FontStyle.Regular),
+                UseVisualStyleBackColor = false,
+                Cursor = Cursors.Hand
+            };
+            btn.FlatAppearance.BorderSize = 1;
+            btn.FlatAppearance.BorderColor = BorderHairline;
+            return btn;
+        }
+
+        private Panel CreateMetricCard(string title, out Label valueLabel, out SleekBar bar, out Label detailLabel, out Label extraLabel)
+        {
+            Panel card = CreateAutoCard();
+            card.Margin = new Padding(4);
+
+            TableLayoutPanel layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 4,
+                Padding = new Padding(12, 8, 12, 10)
+            };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 10F));
             card.Controls.Add(layout);
 
-            Label titleLabel = new Label();
-            titleLabel.Text = title;
-            titleLabel.Dock = DockStyle.Fill;
-            titleLabel.Font = new Font(this.Font, FontStyle.Bold);
+            Label titleLabel = new Label
+            {
+                Text = title,
+                AutoSize = true,
+                Anchor = AnchorStyles.Left,
+                Font = new Font(this.Font, FontStyle.Bold),
+                ForeColor = TextSecondary,
+                Margin = new Padding(0, 0, 6, 2)
+            };
             layout.Controls.Add(titleLabel, 0, 0);
 
-            valueLabel = new Label();
-            valueLabel.Text = "—";
-            valueLabel.Dock = DockStyle.Fill;
-            valueLabel.TextAlign = ContentAlignment.MiddleCenter;
-            valueLabel.Font = new Font("Segoe UI", 26F, FontStyle.Bold);
+            extraLabel = new Label
+            {
+                Text = "—",
+                AutoSize = true,
+                Anchor = AnchorStyles.Right,
+                TextAlign = ContentAlignment.MiddleRight,
+                AutoEllipsis = true,
+                ForeColor = TextSecondary,
+                Margin = new Padding(0, 0, 0, 2)
+            };
+            layout.Controls.Add(extraLabel, 1, 0);
+
+            valueLabel = new Label
+            {
+                Text = "—",
+                AutoSize = true,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Font = new Font("Segoe UI", 20F, FontStyle.Bold),
+                ForeColor = TextPrimary,
+                Margin = new Padding(0, 2, 0, 2)
+            };
             layout.Controls.Add(valueLabel, 0, 1);
+            layout.SetColumnSpan(valueLabel, 2);
 
-            detailLabel = new Label();
-            detailLabel.Text = "Навантаження: —";
-            detailLabel.Dock = DockStyle.Fill;
-            detailLabel.TextAlign = ContentAlignment.MiddleCenter;
-            detailLabel.AutoEllipsis = true;
-            detailLabel.ForeColor = SystemColors.GrayText;
+            detailLabel = new Label
+            {
+                Text = "Навантаження: —",
+                AutoSize = true,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true,
+                ForeColor = TextSecondary,
+                Margin = new Padding(0, 0, 0, 6)
+            };
             layout.Controls.Add(detailLabel, 0, 2);
+            layout.SetColumnSpan(detailLabel, 2);
 
-            extraLabel = new Label();
-            extraLabel.Text = "—";
-            extraLabel.Dock = DockStyle.Fill;
-            extraLabel.TextAlign = ContentAlignment.MiddleCenter;
-            extraLabel.AutoEllipsis = true;
-            extraLabel.ForeColor = SystemColors.GrayText;
-            layout.Controls.Add(extraLabel, 0, 3);
-
-            bar = new ProgressBar();
-            bar.Dock = DockStyle.Fill;
-            bar.Minimum = 0;
-            bar.Maximum = 100;
-            bar.Margin = new Padding(0, 6, 0, 0);
-            layout.Controls.Add(bar, 0, 4);
+            bar = new SleekBar
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 2, 0, 0)
+            };
+            layout.Controls.Add(bar, 0, 3);
+            layout.SetColumnSpan(bar, 2);
 
             return card;
         }
 
         private Button CreateStressButton(string text, Color activeColor)
         {
-            Button button = new Button();
-            button.Text = text;
-            button.Dock = DockStyle.Fill;
-            button.Margin = new Padding(6, 4, 6, 4);
-            button.Padding = new Padding(6);
-            button.Font = new Font(this.Font, FontStyle.Bold);
-            button.FlatStyle = FlatStyle.Flat;
+            Button button = new Button
+            {
+                Text = text,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(3),
+                Padding = new Padding(6, 4, 6, 4),
+                Font = new Font(this.Font, FontStyle.Bold),
+                FlatStyle = FlatStyle.Flat,
+                UseVisualStyleBackColor = false,
+                Cursor = Cursors.Hand,
+                Tag = activeColor
+            };
             button.FlatAppearance.BorderSize = 1;
-            button.FlatAppearance.BorderColor = Color.Gray;
-            button.UseVisualStyleBackColor = false;
-            button.Tag = activeColor;
+            button.FlatAppearance.BorderColor = BorderHairline;
             SetStressButtonState(button, false);
             return button;
         }
@@ -966,8 +1737,8 @@ namespace WorkstationControlServer
         private static void SetStressButtonState(Button button, bool active)
         {
             Color activeColor = button.Tag is Color color ? color : Color.MediumSeaGreen;
-            button.BackColor = active ? activeColor : SystemColors.Control;
-            button.ForeColor = active ? Color.White : SystemColors.ControlText;
+            button.BackColor = active ? activeColor : BgSubtle;
+            button.ForeColor = active ? Color.White : TextPrimary;
         }
 
         private static bool HasTarget(string status, string target)
@@ -1011,29 +1782,94 @@ namespace WorkstationControlServer
             SetStressButtonState(_btnStressGpu, gpu);
             SetStressButtonState(_btnStressRam, ram);
             SetStressButtonState(_btnStressAll, cpu && gpu && ram);
+
+            UpdateStressLiveStatus(cpu, gpu, ram);
+        }
+
+        private void UpdateStressLiveStatus(bool cpu, bool gpu, bool ram)
+        {
+            if (_lblStressLiveInfo == null)
+            {
+                return;
+            }
+
+            List<string> parts = new List<string>(3);
+
+            if (cpu)
+            {
+                parts.Add("CPU: " + _core.Stress.Cpu.ThreadCount + " пот.");
+            }
+
+            if (gpu)
+            {
+                GpuStressor g = _core.Stress.Gpu;
+                parts.Add(g.IsFallback ? "GPU: CPU-fallback" : "GPU: FurMark 2");
+            }
+
+            if (ram)
+            {
+                RamStressor r = _core.Stress.Ram;
+                double ramGb = r.AllocatedBytes / (1024.0 * 1024.0 * 1024.0);
+                double speedGb = r.ThroughputMBps / 1024.0;
+                parts.Add(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "RAM TM5: {0:0.0} ГБ · Цикл {1} · {2} · {3:0.0} ГБ/с · Пом: {4}",
+                    ramGb,
+                    r.CompletedCycles + 1,
+                    r.CurrentPatternName,
+                    speedGb,
+                    r.ErrorCount));
+            }
+
+            string? error = _core.Stress.Gpu.LastError ?? _core.Stress.Ram.LastError ?? _core.Stress.Cpu.LastError;
+            bool hasAnyError = _core.Stress.Ram.ErrorCount > 0 || !string.IsNullOrWhiteSpace(error);
+
+            _lblStressLiveInfo.ForeColor = hasAnyError ? DangerRed : (parts.Count > 0 ? TextPrimary : TextSecondary);
+
+            if (parts.Count > 0)
+            {
+                _lblStressLiveInfo.Text = string.Join("  |  ", parts);
+            }
+            else if (!string.IsNullOrWhiteSpace(error))
+            {
+                _lblStressLiveInfo.Text = error;
+            }
+            else
+            {
+                _lblStressLiveInfo.Text = "Готово до тестування · Повторне натискання вимикає тест";
+            }
         }
 
         private Label AddSummaryRow(TableLayoutPanel grid, int row, string caption)
         {
-            Label name = new Label();
-            name.Text = caption;
-            name.Dock = DockStyle.Fill;
-            name.TextAlign = ContentAlignment.MiddleLeft;
-            name.Font = new Font(this.Font, FontStyle.Bold);
-            name.Margin = new Padding(0, 2, 10, 2);
+            Label name = new Label
+            {
+                Text = caption,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Font = new Font(this.Font, FontStyle.Regular),
+                ForeColor = TextPrimary,
+                Margin = new Padding(0, 2, 10, 2)
+            };
             grid.Controls.Add(name, 0, row);
 
-            Label value = new Label();
-            value.Text = "—";
-            value.Dock = DockStyle.Fill;
-            value.TextAlign = ContentAlignment.MiddleRight;
-            value.Font = new Font("Segoe UI", 13F, FontStyle.Bold);
-            value.ForeColor = Color.FromArgb(40, 90, 160);
-            value.Margin = new Padding(0, 2, 0, 2);
+            Label value = new Label
+            {
+                Text = "—",
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleRight,
+                Font = new Font("Segoe UI", 10.5F, FontStyle.Bold),
+                ForeColor = AccentBlue,
+                Margin = new Padding(0, 2, 0, 2)
+            };
             grid.Controls.Add(value, 1, row);
 
             return value;
         }
+
+        // =========================================================================
+        // ОБРОБНИКИ ПОДІЙ ТА ОНОВЛЕННЯ ДАНИХ
+        // =========================================================================
 
         private void Tabs_SelectedIndexChanged(object? sender, EventArgs e)
         {
@@ -1102,8 +1938,6 @@ namespace WorkstationControlServer
             {
                 dialog.Title = "Збереження звіту сеансу";
                 dialog.Filter = "CSV-файл (*.csv)|*.csv|Текстовий файл (*.txt)|*.txt";
-                // Без розширення: інакше після вибору «Текстовий файл»
-                // діалог дописав би .txt до вже наявного .csv.
                 dialog.FileName = Path.GetFileNameWithoutExtension(
                     SessionReport.SuggestFileName(DateTime.Now));
                 dialog.AddExtension = true;
@@ -1124,7 +1958,6 @@ namespace WorkstationControlServer
                         ? SessionReport.BuildText(_core.Stats, now)
                         : SessionReport.BuildCsv(_core.Stats, now);
 
-                    // BOM допомагає Excel правильно відкрити кирилицю.
                     File.WriteAllText(dialog.FileName, content, new UTF8Encoding(true));
                     AppendEspLog("--- Звіт збережено: " + dialog.FileName, Color.Gray);
 
@@ -1147,14 +1980,12 @@ namespace WorkstationControlServer
             }
         }
 
-        private void Form1_Shown(object sender, EventArgs e)
+        private void Form1_Shown(object? sender, EventArgs e)
         {
             RefreshPorts();
             _core.UiHidden = UiHidden;
             _core.Start();
 
-            // Стан автозапуску читаємо після показу вікна: schtasks
-            // запускається окремим процесом і не має затримувати старт.
             RefreshTrayAutostartState();
 
             int currentBrightness = _core.GetBrightness();
@@ -1162,16 +1993,16 @@ namespace WorkstationControlServer
             {
                 _isUpdatingFromSystem = true;
                 _tbBrightness.Value = currentBrightness;
+                _lblBrightnessVal.Text = currentBrightness + "%";
                 _isUpdatingFromSystem = false;
             }
 
-            // Нова вкладка «Моніторинг» має одразу показувати живі дані,
-            // тому стартуємо опитування без додаткового кліку.
             if (!_isMonitoring)
             {
                 BtnStart_Click(this, EventArgs.Empty);
             }
 
+            LvTasks_Resize(this, EventArgs.Empty);
             _stressUiTimer.Start();
             UpdateStressButtons();
             UpdateSessionSummary();
@@ -1182,8 +2013,6 @@ namespace WorkstationControlServer
             RefreshPorts(string.Empty);
         }
 
-        // desiredPort лише показує конкретний порт (наприклад, обраний у
-        // меню трею); запис у settings.json робить викликач через SetPort.
         private void RefreshPorts(string desiredPort)
         {
             _cmbPort.Items.Clear();
@@ -1209,8 +2038,6 @@ namespace WorkstationControlServer
             _cmbPort.SelectedIndex = index >= 0 ? index : 0;
         }
 
-        // Порт — єдина настройка, яку користувач міняє в UI або треї,
-        // тому зберігаємо її у settings.json одразу.
         private void SetPort(string port)
         {
             if (_core.Config.Port == port)
@@ -1235,9 +2062,11 @@ namespace WorkstationControlServer
             {
                 _serial.Stop();
                 _btnConnect.Text = "Підключити";
+                _btnConnect.BackColor = AccentBlue;
+                _btnConnect.FlatAppearance.BorderColor = AccentBlue;
                 _lblSerialStatus.Text = "Відключено";
-                _lblSerialStatus.ForeColor = Color.Firebrick;
-                _statusDot.BackColor = Color.Firebrick;
+                _lblSerialStatus.ForeColor = DangerRed;
+                _statusDot.BackColor = DangerRed;
                 AppendEspLog("--- Зупинено вручну", Color.Gray);
                 return;
             }
@@ -1253,6 +2082,8 @@ namespace WorkstationControlServer
 
             _serial.Start(port, _core.Config.Baud);
             _btnConnect.Text = "Відключити";
+            _btnConnect.BackColor = DangerRed;
+            _btnConnect.FlatAppearance.BorderColor = DangerRed;
             _lblSerialStatus.Text = port.Length == 0 ? "Очікування CH340..." : "Очікування " + port + "...";
             _lblSerialStatus.ForeColor = Color.DarkOrange;
             _statusDot.BackColor = Color.DarkOrange;
@@ -1273,24 +2104,6 @@ namespace WorkstationControlServer
             _rtbEspLog.Clear();
         }
 
-        private void BtnSend_Click(object? sender, EventArgs e)
-        {
-            string line = _txtManual.Text.Trim();
-            if (line.Length == 0)
-            {
-                return;
-            }
-
-            if (!_serial.IsRunning)
-            {
-                AppendEspLog("--- Порт не запущено", Color.Firebrick);
-                return;
-            }
-
-            _serial.SendLine(line, SendPriority.High);
-            _txtManual.Clear();
-        }
-
         private void Serial_ConnectionChanged(bool isConnected, string portName)
         {
             PostToUi(() =>
@@ -1298,8 +2111,8 @@ namespace WorkstationControlServer
                 _lblSerialStatus.Text = isConnected
                     ? "Підключено: " + portName
                     : "Немає зв'язку, перепідключення...";
-                _lblSerialStatus.ForeColor = isConnected ? Color.Green : Color.Firebrick;
-                _statusDot.BackColor = isConnected ? Color.Green : Color.Firebrick;
+                _lblSerialStatus.ForeColor = isConnected ? Color.Green : DangerRed;
+                _statusDot.BackColor = isConnected ? Color.Green : DangerRed;
                 AppendEspLog(isConnected ? "--- Підключено " + portName : "--- Відключено " + portName, Color.Gray);
             });
         }
@@ -1321,8 +2134,6 @@ namespace WorkstationControlServer
                 return;
             }
 
-            // У треї лог ніхто не бачить: не тримаємо ні рядків, ні
-            // нативних буферів RichTextBox заради невидимого вікна.
             if (!this.Visible || this.WindowState == FormWindowState.Minimized)
             {
                 return;
@@ -1339,8 +2150,6 @@ namespace WorkstationControlServer
             _rtbEspLog.ScrollToCaret();
         }
 
-        // Буфер обмежений останніми 200 рядками: RichTextBox тримає
-        // окремий нативний буфер на весь текст.
         private void TrimEspLog()
         {
             int lineCount = _rtbEspLog.Lines.Length;
@@ -1349,9 +2158,6 @@ namespace WorkstationControlServer
                 return;
             }
 
-            // Видаляємо зайві верхні рядки через виділення: присвоєння
-            // _rtbEspLog.Lines стирає RTF і всі кольори, а видалення
-            // тексту зберігає форматування решти рядків.
             int excess = lineCount - EspLogMaxLines;
             int cutIndex = _rtbEspLog.GetFirstCharIndexFromLine(excess);
             if (cutIndex <= 0)
@@ -1367,7 +2173,7 @@ namespace WorkstationControlServer
             _rtbEspLog.SelectionLength = 0;
         }
 
-        private void BtnStart_Click(object sender, EventArgs e)
+        private void BtnStart_Click(object? sender, EventArgs e)
         {
             _isMonitoring = !_isMonitoring;
             _core.SetActivePage(_isMonitoring ? "all" : "none");
@@ -1375,17 +2181,18 @@ namespace WorkstationControlServer
             if (_isMonitoring)
             {
                 _btnStart.Text = "Зупинити моніторинг заліза";
+                _btnStart.BackColor = DangerRed;
+                _btnStart.FlatAppearance.BorderColor = DangerRed;
             }
             else
             {
                 _btnStart.Text = "Почати моніторинг заліза";
-                _txtTasks.Text = "Моніторинг процесів на паузі.";
+                _btnStart.BackColor = AccentBlue;
+                _btnStart.FlatAppearance.BorderColor = AccentBlue;
+                SetTasksPlaceholder("Моніторинг процесів на паузі.");
             }
         }
 
-        // Скидання сеансу доступне і з верхньої панелі, і з ESP
-        // ({"cmd":"session_reset"}). Історія та піки очищуються,
-        // а стрес-тести продовжують працювати.
         private void BtnResetSession_Click(object? sender, EventArgs e)
         {
             _core.ResetSession();
@@ -1393,31 +2200,13 @@ namespace WorkstationControlServer
             AppendEspLog("--- Сеанс скинуто", Color.Gray);
         }
 
-        private void BtnStressCpu_Click(object? sender, EventArgs e)
-        {
-            RunStress(StressManager.TargetCpu);
-        }
-
-        private void BtnStressGpu_Click(object? sender, EventArgs e)
-        {
-            RunStress(StressManager.TargetGpu);
-        }
-
-        private void BtnStressRam_Click(object? sender, EventArgs e)
-        {
-            RunStress(StressManager.TargetRam);
-        }
-
-        private void BtnStressAll_Click(object? sender, EventArgs e)
-        {
-            RunStress(StressManager.TargetAll);
-        }
+        private void BtnStressCpu_Click(object? sender, EventArgs e) => ToggleStress(StressManager.TargetCpu);
+        private void BtnStressGpu_Click(object? sender, EventArgs e) => ToggleStress(StressManager.TargetGpu);
+        private void BtnStressRam_Click(object? sender, EventArgs e) => ToggleStress(StressManager.TargetRam);
+        private void BtnStressAll_Click(object? sender, EventArgs e) => ToggleStress(StressManager.TargetAll);
 
         private void BtnStressStop_Click(object? sender, EventArgs e)
         {
-            // Зупинка RAM/GPU дочікується потоків і викликає GC: на UI-потоці
-            // це помітно заморозило б вікно. Поки триває зупинка, запуск
-            // нових тестів недоступний, щоб не змагатися за порядок команд.
             SetStressControlsEnabled(false);
 
             Task.Run(() =>
@@ -1425,6 +2214,7 @@ namespace WorkstationControlServer
                 try
                 {
                     _core.StopStress();
+                    _core.Stress.StopAll();
                 }
                 catch (Exception ex)
                 {
@@ -1455,60 +2245,80 @@ namespace WorkstationControlServer
             _btnStressStop.Enabled = enabled;
         }
 
-        // Запуск у фоні: виділення RAM може тривати секунди й заморозило б UI.
-        private void RunStress(string target)
+        private void ToggleStress(string target)
         {
+            SetStressControlsEnabled(false);
+
             Task.Run(() =>
             {
                 try
                 {
-                    _core.StartStress(target);
-                    PostToUi(UpdateStressButtons);
+                    StressManager stress = _core.Stress;
+                    bool shouldStop = target switch
+                    {
+                        StressManager.TargetCpu => stress.Cpu.IsCpuRunning,
+                        StressManager.TargetGpu => stress.Gpu.IsGpuRunning,
+                        StressManager.TargetRam => stress.Ram.IsRamRunning,
+                        StressManager.TargetAll => stress.Cpu.IsCpuRunning && stress.Gpu.IsGpuRunning && stress.Ram.IsRamRunning,
+                        _ => false
+                    };
+
+                    if (shouldStop)
+                    {
+                        if (target == StressManager.TargetAll)
+                        {
+                            _core.StopStress();
+                            stress.StopAll();
+                        }
+                        else
+                        {
+                            stress.StopTest(target);
+                            if (stress.GetActiveStatus() == StressManager.StatusNone)
+                            {
+                                _core.StopStress();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _core.StartStress(target);
+                    }
                 }
                 catch (Exception ex)
                 {
                     PostToUi(() => MessageBox.Show(
                         this,
-                        "Не вдалося запустити тест: " + ex.Message,
+                        "Помилка керування стрес-тестом: " + ex.Message,
                         "Стрес-тест",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error));
                 }
+                finally
+                {
+                    PostToUi(() =>
+                    {
+                        SetStressControlsEnabled(true);
+                        UpdateStressButtons();
+                    });
+                }
             });
         }
 
-        private void BtnPrev_Click(object sender, EventArgs e)
-        {
-            _core.MediaPrev(CommandSource.Form);
-        }
+        private void BtnPrev_Click(object? sender, EventArgs e) => _core.MediaPrev(CommandSource.Form);
+        private void BtnPlay_Click(object? sender, EventArgs e) => _core.MediaPlayPause(CommandSource.Form);
+        private void BtnNext_Click(object? sender, EventArgs e) => _core.MediaNext(CommandSource.Form);
 
-        private void BtnPlay_Click(object sender, EventArgs e)
+        private void TbBrightness_Scroll(object? sender, EventArgs e)
         {
-            _core.MediaPlayPause(CommandSource.Form);
-        }
-
-        private void BtnNext_Click(object sender, EventArgs e)
-        {
-            _core.MediaNext(CommandSource.Form);
-        }
-
-        private void TbBrightness_Scroll(object sender, EventArgs e)
-        {
+            _lblBrightnessVal.Text = _tbBrightness.Value + "%";
             if (_isUpdatingFromSystem) return;
             _core.SetBrightness(CommandSource.Form, _tbBrightness.Value);
         }
 
-        private void BtnLock_Click(object sender, EventArgs e)
-        {
-            _core.LockPC(CommandSource.Form);
-        }
+        private void BtnLock_Click(object? sender, EventArgs e) => _core.LockPC(CommandSource.Form);
+        private void BtnScreenOff_Click(object? sender, EventArgs e) => _core.TurnOffMonitor(CommandSource.Form);
 
-        private void BtnScreenOff_Click(object sender, EventArgs e)
-        {
-            _core.TurnOffMonitor(CommandSource.Form);
-        }
-
-        private void BtnSleep_Click(object sender, EventArgs e)
+        private void BtnSleep_Click(object? sender, EventArgs e)
         {
             DialogResult dialogResult = MessageBox.Show("Перевести комп'ютер у сон?", "Підтвердження", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (dialogResult == DialogResult.Yes)
@@ -1517,7 +2327,7 @@ namespace WorkstationControlServer
             }
         }
 
-        private void BtnShutdown_Click(object sender, EventArgs e)
+        private void BtnShutdown_Click(object? sender, EventArgs e)
         {
             DialogResult dialogResult = MessageBox.Show("Ви дійсно хочете вимкнути комп'ютер?", "Підтвердження", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (dialogResult == DialogResult.Yes)
@@ -1526,41 +2336,41 @@ namespace WorkstationControlServer
             }
         }
 
-        private void TbVolume_Scroll(object sender, EventArgs e)
+        private void TbVolume_Scroll(object? sender, EventArgs e)
         {
+            _lblVolumeVal.Text = _tbVolume.Value + "%";
             if (_isUpdatingFromSystem) return;
             _core.SetMasterVolume(CommandSource.Form, _tbVolume.Value);
         }
 
-        private void ChkMute_CheckedChanged(object sender, EventArgs e)
+        private void ChkMute_CheckedChanged(object? sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
             _core.SetMute(CommandSource.Form, _chkMute.Checked);
         }
 
-        private void ChkMicMute_CheckedChanged(object sender, EventArgs e)
+        private void ChkMicMute_CheckedChanged(object? sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
             _core.SetMicMute(CommandSource.Form, _chkMicMute.Checked);
         }
 
-        private void AppVolume_Scroll(object sender, EventArgs e)
+        private void AppVolume_Scroll(object? sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
             TrackBar tb = (TrackBar)sender;
-            string processName = (string)tb.Tag;
+            string processName = (string)tb.Tag!;
             _core.SetAppVolume(CommandSource.Form, processName, tb.Value);
         }
 
-        private void AppMute_CheckedChanged(object sender, EventArgs e)
+        private void AppMute_CheckedChanged(object? sender, EventArgs e)
         {
             if (_isUpdatingFromSystem) return;
             CheckBox chk = (CheckBox)sender;
-            string processName = (string)chk.Tag;
+            string processName = (string)chk.Tag!;
             _core.SetAppMute(CommandSource.Form, processName, chk.Checked);
         }
 
-        // Події ядра приходять з фонових потоків, тому всі оновлення йдуть через BeginInvoke.
         private void PostToUi(Action action)
         {
             if (IsDisposed || !IsHandleCreated)
@@ -1576,7 +2386,6 @@ namespace WorkstationControlServer
                 }
                 catch (InvalidOperationException)
                 {
-                    // Вікно вже закривається
                 }
                 return;
             }
@@ -1584,10 +2393,7 @@ namespace WorkstationControlServer
             action();
         }
 
-        private void Core_TelemetryUpdated(TelemetryData data)
-        {
-            PostToUi(() => RenderTelemetry(data));
-        }
+        private void Core_TelemetryUpdated(TelemetryData data) => PostToUi(() => RenderTelemetry(data));
 
         private void Core_TrafficUpdated(double downloadMBps, double uploadMBps)
         {
@@ -1617,37 +2423,13 @@ namespace WorkstationControlServer
             });
         }
 
-        private void Core_MasterAudioChanged(float volume, bool isMuted)
-        {
-            PostToUi(() => RenderMasterAudio(volume, isMuted));
-        }
+        private void Core_MasterAudioChanged(float volume, bool isMuted) => PostToUi(() => RenderMasterAudio(volume, isMuted));
+        private void Core_MicChanged(bool isMuted) => PostToUi(() => RenderMic(isMuted));
+        private void Core_AppAudioChanged(List<AudioSessionInfo> sessions) => PostToUi(() => RenderApps(sessions));
+        private void Core_TrackChanged(TrackState track) => PostToUi(() => RenderTrack(track));
+        private void Core_ProcessesUpdated(List<ProcessInfo> processes) => PostToUi(() => RenderProcesses(processes));
 
-        private void Core_MicChanged(bool isMuted)
-        {
-            PostToUi(() => RenderMic(isMuted));
-        }
-
-        private void Core_AppAudioChanged(List<AudioSessionInfo> sessions)
-        {
-            PostToUi(() => RenderApps(sessions));
-        }
-
-        private void Core_TrackChanged(TrackState track)
-        {
-            PostToUi(() => RenderTrack(track));
-        }
-
-        private void Core_ProcessesUpdated(List<ProcessInfo> processes)
-        {
-            PostToUi(() => RenderProcesses(processes));
-        }
-
-        // У треї вікно приховане: будувати рядки для невидимих TextBox
-        // означає щосекунди створювати смiття, яке потім збирає GC.
-        private bool UiHidden
-        {
-            get { return !this.Visible || this.WindowState == FormWindowState.Minimized; }
-        }
+        private bool UiHidden => !this.Visible || this.WindowState == FormWindowState.Minimized;
 
         private void RenderTelemetry(TelemetryData data)
         {
@@ -1657,11 +2439,11 @@ namespace WorkstationControlServer
             }
 
             RenderMetricCards(data);
-            UpdateCharts();
+            UpdateCharts(data);
             UpdateSessionSummary();
         }
 
-        private void UpdateCharts()
+        private void UpdateCharts(TelemetryData latest)
         {
             if (_core == null || _tempChart == null || _loadChart == null)
             {
@@ -1687,6 +2469,36 @@ namespace WorkstationControlServer
             _loadChart.SetValues(0, cpuLoads);
             _loadChart.SetValues(1, gpuLoads);
             _loadChart.SetValues(2, ramLoads);
+
+            string cpuT = latest.CpuTemperature > 0 ? latest.CpuTemperature + " °C" : "N/A";
+            string gpuT = latest.GpuTemperature > 0 ? latest.GpuTemperature + " °C" : "N/A";
+
+            _lblTempCpuStat.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "CPU: {0} (пік {1})",
+                cpuT,
+                FormatTemperature(stats.MaxCpuTemperature));
+
+            _lblTempGpuStat.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "GPU: {0} (пік {1})",
+                gpuT,
+                FormatTemperature(stats.MaxGpuTemperature));
+
+            _lblLoadCpuStat.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "CPU: {0}%",
+                Math.Clamp(latest.CpuLoad, 0, 100));
+
+            _lblLoadGpuStat.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "GPU: {0}%",
+                Math.Clamp(latest.GpuLoad, 0, 100));
+
+            _lblLoadRamStat.Text = string.Format(
+                CultureInfo.InvariantCulture,
+                "RAM: {0}%",
+                Math.Clamp(latest.RamUsagePercent, 0, 100));
         }
 
         private static double[] ToDoubleArray(IReadOnlyList<int> values)
@@ -1723,9 +2535,6 @@ namespace WorkstationControlServer
                 Math.Max(0.0, data.RamUsedGB),
                 Math.Max(0.0, data.RamTotalGB));
 
-            // Частота й потужність раніше друкувалися у текстовому лозі;
-            // тепер вони живуть у картках поруч з температурою та
-            // навантаженням.
             _lblCpuExtra.Text = string.Format(
                 CultureInfo.InvariantCulture,
                 "{0} MHz · {1}",
@@ -1750,12 +2559,28 @@ namespace WorkstationControlServer
 
         private void RenderProcesses(List<ProcessInfo> topProcs)
         {
-            string taskLog = "=== Топ-5 процесів (ОЗП) ===\r\n\r\n";
-            foreach (ProcessInfo pInfo in topProcs)
+            if (topProcs == null || topProcs.Count == 0)
             {
-                taskLog += pInfo.Name + ": \t\t" + (pInfo.RamBytes / 1024 / 1024) + " MB\r\n";
+                SetTasksPlaceholder("Немає активних процесів.");
+                return;
             }
-            _txtTasks.Text = taskLog;
+
+            _lvTasks.BeginUpdate();
+            _lvTasks.Items.Clear();
+
+            for (int i = 0; i < topProcs.Count; i++)
+            {
+                ProcessInfo pInfo = topProcs[i];
+                long mb = pInfo.RamBytes / 1024 / 1024;
+
+                ListViewItem item = new ListViewItem((i + 1).ToString(CultureInfo.InvariantCulture) + ".");
+                item.SubItems.Add(pInfo.Name);
+                item.SubItems.Add(mb.ToString(CultureInfo.InvariantCulture) + " MB");
+                _lvTasks.Items.Add(item);
+            }
+
+            _lvTasks.EndUpdate();
+            LvTasks_Resize(this, EventArgs.Empty);
         }
 
         private void RenderNetwork()
@@ -1765,7 +2590,7 @@ namespace WorkstationControlServer
                 return;
             }
 
-            _txtNetwork.Text = _lastPingStr + string.Format("\r\n\r\nЗавантаження: {0:0.0} MB/s | Віддача: {1:0.0} MB/s", _downloadMBps, _uploadMBps);
+            _txtNetwork.Text = _lastPingStr + string.Format("\r\nЗавантаження: {0:0.0} MB/s  |  Віддача: {1:0.0} MB/s", _downloadMBps, _uploadMBps);
         }
 
         private void RenderMasterAudio(float volume, bool isMuted)
@@ -1776,7 +2601,9 @@ namespace WorkstationControlServer
             }
 
             _isUpdatingFromSystem = true;
-            _tbVolume.Value = Math.Clamp((int)Math.Round(volume), 0, 100);
+            int vol = Math.Clamp((int)Math.Round(volume), 0, 100);
+            _tbVolume.Value = vol;
+            _lblVolumeVal.Text = vol + "%";
             _chkMute.Checked = isMuted;
             _isUpdatingFromSystem = false;
         }
@@ -1791,6 +2618,20 @@ namespace WorkstationControlServer
             _isUpdatingFromSystem = true;
             _chkMicMute.Checked = isMuted;
             _isUpdatingFromSystem = false;
+        }
+
+        private void PnlApps_Resize(object? sender, EventArgs e)
+        {
+            int itemWidth = GetAppItemWidth();
+            foreach (Panel panel in _appPanels.Values)
+            {
+                panel.Width = itemWidth;
+            }
+        }
+
+        private int GetAppItemWidth()
+        {
+            return Math.Max(220, _pnlApps.ClientSize.Width - 28);
         }
 
         private void RenderApps(List<AudioSessionInfo> currentSessions)
@@ -1820,17 +2661,19 @@ namespace WorkstationControlServer
                 Panel panel = _appPanels[name];
                 _pnlApps.Controls.Remove(panel);
                 _appPanels.Remove(name);
-                // Без Dispose закрита аудіосесія лишає HWND та GDI-дескриптори.
                 panel.Dispose();
             }
 
             foreach (AudioSessionInfo session in currentSessions)
             {
-                if (_appPanels.ContainsKey(session.ProcessName))
+                if (_appPanels.TryGetValue(session.ProcessName, out Panel? p))
                 {
-                    Panel p = _appPanels[session.ProcessName];
-                    TrackBar tb = (TrackBar)p.Controls["tb_" + session.ProcessName];
-                    CheckBox chk = (CheckBox)p.Controls["chk_" + session.ProcessName];
+                    TrackBar? tb = p.Controls.Find("tb_" + session.ProcessName, true).Length > 0
+                        ? p.Controls.Find("tb_" + session.ProcessName, true)[0] as TrackBar
+                        : null;
+                    CheckBox? chk = p.Controls.Find("chk_" + session.ProcessName, true).Length > 0
+                        ? p.Controls.Find("chk_" + session.ProcessName, true)[0] as CheckBox
+                        : null;
 
                     if (tb != null && chk != null)
                     {
@@ -1855,53 +2698,74 @@ namespace WorkstationControlServer
 
         private void BtnRefreshProcs_Click(object? sender, EventArgs e)
         {
-            _txtTasks.Text = "Оновлення...";
+            SetTasksPlaceholder("Оновлення списку процесів...");
             _core.RefreshProcesses();
         }
 
         private Panel CreateAppControlPanel(AudioSessionInfo info)
         {
-            Panel p = new Panel();
-            p.Width = 540;
-            p.Height = 85;
-            p.Name = "pnl_" + info.ProcessName;
+            Panel card = CreateFillCard();
+            card.Name = "pnl_" + info.ProcessName;
+            card.Width = GetAppItemWidth();
+            card.Height = 60;
+            card.Margin = new Padding(0, 0, 0, 6);
+            card.Padding = new Padding(10, 5, 10, 5);
 
-            Label lbl = new Label();
-            lbl.Text = info.ProcessName;
-            lbl.Top = 5;
-            lbl.Left = 10;
-            lbl.Width = 450;
-            p.Controls.Add(lbl);
+            TableLayoutPanel grid = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 2
+            };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            card.Controls.Add(grid);
 
-            TrackBar tb = new TrackBar();
-            tb.Name = "tb_" + info.ProcessName;
-            tb.Tag = info.ProcessName;
-            tb.Minimum = 0;
-            tb.Maximum = 100;
-            tb.TickFrequency = 10;
-            tb.Value = (int)Math.Round(info.Volume);
-            tb.Top = 35;
-            tb.Left = 5;
-            tb.Width = 430;
-            tb.Scroll += new EventHandler(AppVolume_Scroll);
-            p.Controls.Add(tb);
+            Label lbl = new Label
+            {
+                Text = info.ProcessName,
+                Font = new Font(this.Font, FontStyle.Bold),
+                AutoEllipsis = true,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0)
+            };
+            grid.Controls.Add(lbl, 0, 0);
+            grid.SetColumnSpan(lbl, 2);
 
-            CheckBox chk = new CheckBox();
-            chk.Name = "chk_" + info.ProcessName;
-            chk.Tag = info.ProcessName;
-            chk.Text = "Mute";
-            chk.Checked = info.IsMuted;
-            chk.Top = 40;
-            chk.Left = 440;
-            chk.Width = 90;
-            chk.CheckedChanged += new EventHandler(AppMute_CheckedChanged);
-            p.Controls.Add(chk);
+            TrackBar tb = new TrackBar
+            {
+                Name = "tb_" + info.ProcessName,
+                Tag = info.ProcessName,
+                Minimum = 0,
+                Maximum = 100,
+                TickFrequency = 10,
+                TickStyle = TickStyle.None,
+                Value = (int)Math.Round(info.Volume),
+                Dock = DockStyle.Fill,
+                Height = 26,
+                Margin = new Padding(0, 2, 0, 0)
+            };
+            tb.Scroll += AppVolume_Scroll;
+            grid.Controls.Add(tb, 0, 1);
 
-            return p;
+            CheckBox chk = new CheckBox
+            {
+                Name = "chk_" + info.ProcessName,
+                Tag = info.ProcessName,
+                Text = "Mute",
+                AutoSize = true,
+                Anchor = AnchorStyles.Right,
+                Checked = info.IsMuted,
+                Margin = new Padding(10, 2, 0, 0)
+            };
+            chk.CheckedChanged += AppMute_CheckedChanged;
+            grid.Controls.Add(chk, 1, 1);
+
+            return card;
         }
 
-        // Приховане вікно не має тримати важку обкладинку в памʼяті:
-        // при показі вона прийде з наступною подією треку.
         private void RenderTrack(TrackState track)
         {
             if (UiHidden)
@@ -1913,9 +2777,11 @@ namespace WorkstationControlServer
                 ? "Трек не відтворюється"
                 : track.Title;
 
-            _lblTrackArtist.Text = track.Artist ?? string.Empty;
+            _lblTrackArtist.Text = string.IsNullOrWhiteSpace(track.Artist)
+                ? "Немає активного медіа"
+                : track.Artist;
 
-            Image newImage = null;
+            Image? newImage = null;
 
             if (track.AlbumArt != null && track.AlbumArt.Length > 0)
             {
@@ -1929,19 +2795,16 @@ namespace WorkstationControlServer
                 }
                 catch
                 {
-                    // Дані не є зображенням або пошкоджені
                 }
             }
 
-            Image oldImage = _picAlbumArt.Image;
+            Image? oldImage = _picAlbumArt.Image;
             _picAlbumArt.Image = newImage;
             oldImage?.Dispose();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            // Закриття хрестиком — це згортання в трей, а не вихід:
-            // моніторинг заліза і зв'язок з ESP мають лишатися живими.
             if (!_reallyExit && e.CloseReason == CloseReason.UserClosing)
             {
                 Settings settings = _core.Config;
@@ -1961,11 +2824,10 @@ namespace WorkstationControlServer
             _stressUiTimer?.Stop();
             _stressUiTimer?.Dispose();
 
-            // При справжньому виході примусово знімаємо навантаження:
-            // інакше потоки стрес-тесту переживуть закриття вікна.
             try
             {
                 _core?.StopStress();
+                _core?.Stress.StopAll();
             }
             catch (Exception ex)
             {
@@ -1983,8 +2845,6 @@ namespace WorkstationControlServer
 
             try
             {
-                // Серійний порт зупиняємо явно до Dispose: робочий потік не
-                // повинен лишитися у спробі нової передачі під час виходу.
                 _serial?.Stop();
                 _serial?.Dispose();
             }
@@ -2001,10 +2861,80 @@ namespace WorkstationControlServer
             {
                 Log.Info("Помилка зупинки ядра сервера: " + ex.Message);
             }
+
             _picAlbumArt?.Image?.Dispose();
             _trayIcon?.Dispose();
             _trayMenu?.Dispose();
             base.OnFormClosing(e);
+        }
+
+        private sealed class HairlinePanel : Panel
+        {
+            public HairlinePanel()
+            {
+                SetStyle(ControlStyles.ResizeRedraw | ControlStyles.OptimizedDoubleBuffer, true);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                using (Pen pen = new Pen(BorderHairline, 1F))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                }
+            }
+        }
+
+        private sealed class SleekBar : Control
+        {
+            private int _value;
+
+            public SleekBar()
+            {
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                Height = 6;
+            }
+
+            public int Value
+            {
+                get => _value;
+                set
+                {
+                    int clamped = Math.Clamp(value, 0, 100);
+                    if (_value != clamped)
+                    {
+                        _value = clamped;
+                        Invalidate();
+                    }
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int barHeight = 6;
+                int y = (Height - barHeight) / 2;
+
+                using (SolidBrush trackBrush = new SolidBrush(Color.FromArgb(228, 231, 236)))
+                {
+                    e.Graphics.FillRectangle(trackBrush, 0, y, Width, barHeight);
+                }
+
+                if (_value > 0 && Width > 0)
+                {
+                    int fillWidth = (int)Math.Round(Width * (_value / 100.0));
+                    Color fillColor = _value >= 90
+                        ? Color.FromArgb(220, 38, 38)
+                        : _value >= 75
+                            ? Color.FromArgb(217, 119, 6)
+                            : Color.FromArgb(37, 99, 235);
+
+                    using (SolidBrush fillBrush = new SolidBrush(fillColor))
+                    {
+                        e.Graphics.FillRectangle(fillBrush, 0, y, Math.Max(2, fillWidth), barHeight);
+                    }
+                }
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 using System;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 
 namespace WorkstationControlServer.StressTest
@@ -10,19 +11,26 @@ namespace WorkstationControlServer.StressTest
     {
         None = 0,
         Direct3D11 = 1,
-        CpuFallback = 2
+        CpuFallback = 2,
+        FurMark2 = 3
+    }
+
+    /// <summary>Цільові підсистеми відеокарти для стрес-тесту.</summary>
+    [Flags]
+    public enum GpuWorkloadMode
+    {
+        None = 0,
+        Core = 1,
+        Vram = 2,
+        Both = Core | Vram
     }
 
     /// <summary>
-    /// Навантажувач відеокарти через Direct3D 11 compute-шейдер.
-    /// Шейдер безперервно перераховує структурований буфер, доки не
-    /// встановлено флаг зупинки. Якщо D3D11 або компілятор шейдерів
-    /// недоступні (або пристрій втрачено), тест безпечно переходить
-    /// на багатопотокове навантаження CPU, щоб не впасти.
+    /// Керує портативним FurMark 2 (furmark.exe) через CLI для 3D-прогріву відеокарти (Vulkan / OpenGL).
     /// </summary>
     public sealed class GpuStressor : IDisposable
     {
-        private const int StopJoinTimeoutMs = 5000;
+        private const int StopJoinTimeoutMs = 4000;
 
         private readonly object _sync = new object();
         private readonly object _stopSync = new object();
@@ -30,30 +38,49 @@ namespace WorkstationControlServer.StressTest
         private readonly int? _fallbackThreads;
 
         private GpuSession? _session;
+        private string? _customFurMarkPath;
         private string? _lastError;
         private volatile bool _running;
+        private volatile int _workloadMode = (int)GpuWorkloadMode.Core;
+        private volatile int _vramErrorCount;
+        private long _allocatedVramBytes;
+        private string _adapterName = string.Empty;
+        private ulong _detectedVramBytes;
         private bool _disposed;
 
-        /// <param name="allowNativeGpu">
-        /// Чи дозволено використовувати реальний Direct3D 11. Якщо false,
-        /// одразу використовується CPU-fallback (корисно для тестів).
-        /// </param>
-        /// <param name="fallbackThreads">
-        /// Кількість потоків CPU-fallback. За замовчуванням — усі логічні ядра.
-        /// </param>
-        public GpuStressor(bool allowNativeGpu = true, int? fallbackThreads = null)
+        public GpuStressor(bool allowNativeGpu = true, int? fallbackThreads = null, string? furMarkPath = null)
         {
             _allowNativeGpu = allowNativeGpu;
             _fallbackThreads = fallbackThreads;
+            _customFurMarkPath = furMarkPath;
+
+            DetectPrimaryAdapter(out _adapterName, out _detectedVramBytes);
+            AppDomain.CurrentDomain.ProcessExit += OnHostProcessExit;
+        }
+
+        /// <summary>Шлях до furmark.exe (автоматично шукає в папках tools та FurMark*).</summary>
+        public string? FurMarkExecutablePath
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _customFurMarkPath ?? FindFurMarkExecutable();
+                }
+            }
+            set
+            {
+                lock (_sync)
+                {
+                    _customFurMarkPath = value;
+                }
+            }
         }
 
         /// <summary>Чи триває навантаження відеокарти зараз.</summary>
-        public bool IsGpuRunning
-        {
-            get { return _running; }
-        }
+        public bool IsGpuRunning => _running;
 
-        /// <summary>Поточний режим навантаження.</summary>
+        /// <summary>Поточний бекенд виконання.</summary>
         public GpuBackend Backend
         {
             get
@@ -61,6 +88,31 @@ namespace WorkstationControlServer.StressTest
                 lock (_sync)
                 {
                     return _session?.Backend ?? GpuBackend.None;
+                }
+            }
+        }
+
+        /// <summary>Режим навантаження відеокарти (3D-ядро GPU).</summary>
+        public GpuWorkloadMode WorkloadMode
+        {
+            get => (GpuWorkloadMode)_workloadMode;
+            set => Interlocked.Exchange(ref _workloadMode, (int)GpuWorkloadMode.Core);
+        }
+
+        /// <summary>Орієнтовний обсяг VRAM, задіяний у тесті (у байтах).</summary>
+        public long AllocatedVramBytes => Interlocked.Read(ref _allocatedVramBytes);
+
+        /// <summary>Кількість помилок VRAM.</summary>
+        public int VramErrorCount => _vramErrorCount;
+
+        /// <summary>Назва активного DXGI-адаптера.</summary>
+        public string AdapterName
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _adapterName;
                 }
             }
         }
@@ -77,9 +129,7 @@ namespace WorkstationControlServer.StressTest
             }
         }
 
-        /// <summary>
-        /// Причина переходу в CPU-fallback або помилка фонового потоку.
-        /// </summary>
+        /// <summary>Помилка запуску FurMark 2, якщо він не знайдений або завершився під час ініціалізації.</summary>
         public string? LastError
         {
             get
@@ -91,10 +141,6 @@ namespace WorkstationControlServer.StressTest
             }
         }
 
-        /// <summary>
-        /// Запускає навантаження GPU у фоновому потоці. Повторний виклик
-        /// під час роботи нічого не робить.
-        /// </summary>
         public void StartGpu()
         {
             lock (_sync)
@@ -102,32 +148,87 @@ namespace WorkstationControlServer.StressTest
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_session != null) return;
 
-                GpuSession session = new GpuSession(_allowNativeGpu);
-                Thread worker = new Thread(() => RunWorker(session))
-                {
-                    IsBackground = true,
-                    Name = "GpuStressor"
-                };
+                _workloadMode = (int)GpuWorkloadMode.Core;
 
-                session.Worker = worker;
+                GpuSession session = new GpuSession(GpuWorkloadMode.Core);
                 _session = session;
                 _lastError = null;
+                _vramErrorCount = 0;
+                Interlocked.Exchange(ref _allocatedVramBytes, 0);
                 _running = true;
-                worker.Start();
+
+                if (!_allowNativeGpu)
+                {
+                    StartCpuFallbackSession(session);
+                    return;
+                }
+
+                string? exePath = _customFurMarkPath ?? FindFurMarkExecutable();
+                if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+                {
+                    _running = false;
+                    _session = null;
+                    _lastError = $"Не знайдено furmark.exe (пошук від: {AppContext.BaseDirectory}).";
+                    return;
+                }
+
+                try
+                {
+                    string furMarkDir = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory;
+
+                    session.ExecutablePath = exePath;
+                    session.WorkingDirectory = furMarkDir;
+                    session.PrimaryArguments = "--demo furmark-vk --width 1920 --height 1080";
+                    session.FallbackArguments = "--demo furmark-gl --width 1920 --height 1080";
+
+                    Process? process = LaunchFurMarkProcess(exePath, furMarkDir, session.PrimaryArguments);
+                    if (process == null)
+                    {
+                        _running = false;
+                        _session = null;
+                        _lastError = "Не вдалося запустити процес furmark.exe.";
+                        return;
+                    }
+
+                    session.Process = process;
+                    session.Backend = GpuBackend.FurMark2;
+
+                    Thread watcher = new Thread(() => WatchFurMarkProcess(session, process))
+                    {
+                        IsBackground = true,
+                        Name = "FurMark2-Watcher"
+                    };
+                    session.Watcher = watcher;
+                    watcher.Start();
+                }
+                catch (Exception ex)
+                {
+                    _running = false;
+                    _session = null;
+                    _lastError = "Помилка запуску FurMark 2: " + ex.Message;
+                }
             }
         }
 
-        /// <summary>
-        /// Зупиняє навантаження та дочікується звільнення GPU-ресурсів.
-        /// Безпечний виклик, навіть якщо тест не запущений.
-        /// </summary>
         public void StopGpu()
         {
-            // Паралельні StopGpu не мають змагатися за Set/Dispose події.
             lock (_stopSync)
             {
                 StopGpuCore();
             }
+        }
+
+        private static Process? LaunchFurMarkProcess(string exePath, string workingDirectory, string arguments)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = arguments,
+                WorkingDirectory = workingDirectory,
+                UseShellExecute = false
+            };
+
+            return Process.Start(psi);
         }
 
         private void StopGpuCore()
@@ -139,152 +240,373 @@ namespace WorkstationControlServer.StressTest
                 if (session == null) return;
 
                 _running = false;
+                _session = null;
             }
 
             session.Stop.Set();
 
-            bool workerStopped = true;
-            Thread? worker = session.Worker;
-            if (worker == Thread.CurrentThread)
-            {
-                workerStopped = false;
-            }
-            else if (worker != null)
-            {
-                workerStopped = worker.Join(StopJoinTimeoutMs);
-            }
-
-            // Ресурси GPU звільняє сам робочий потік у finally після
-            // виходу з native.Run. Звільняти їх тут небезпечно: потік
-            // міг ще виконувати dispatch і працював би зі звільненим
-            // пристроєм. Якщо Join не дочекався — лишаємо сесію, щоб
-            // повторний StopGpu дочекався, а StartGpu не створив другу.
-            if (!workerStopped)
-            {
-                return;
-            }
-
+            Process? proc;
             lock (_sync)
             {
-                if (!ReferenceEquals(_session, session))
-                {
-                    return;
-                }
-
-                _session = null;
+                proc = session.Process;
+                session.Process = null;
             }
 
+            if (proc != null)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        try
+                        {
+                            proc.Kill(entireProcessTree: true);
+                        }
+                        catch
+                        {
+                            proc.Kill();
+                        }
+
+                        proc.WaitForExit(StopJoinTimeoutMs);
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
+            }
+
+            Thread? watcher = session.Watcher;
+            if (watcher != null && watcher != Thread.CurrentThread)
+            {
+                watcher.Join(StopJoinTimeoutMs);
+            }
+
+            Interlocked.Exchange(ref _allocatedVramBytes, 0);
             session.Stop.Dispose();
         }
 
-        private void RunWorker(GpuSession session)
+        private void WatchFurMarkProcess(GpuSession session, Process initialProcess)
         {
-            NativeGpuLoad? native = null;
+            Process currentProcess = initialProcess;
+            int attempt = 0;
+
             try
             {
-                if (session.AllowNativeGpu)
+                while (!session.Stop.IsSet)
                 {
+                    Stopwatch uptime = Stopwatch.StartNew();
+                    currentProcess.WaitForExit();
+                    uptime.Stop();
+
+                    int exitCode = 0;
                     try
                     {
-                        native = NativeGpuLoad.TryCreate();
+                        exitCode = currentProcess.ExitCode;
                     }
-                    catch (Exception ex)
+                    catch
                     {
-                        SetError(session, "GPU недоступний (" + ex.Message + ").");
                     }
 
-                    if (native != null)
+                    currentProcess.Dispose();
+
+                    if (session.Stop.IsSet)
                     {
-                        bool stillCurrent;
-                        lock (_sync)
-                        {
-                            stillCurrent = ReferenceEquals(_session, session);
-                            if (stillCurrent)
-                            {
-                                session.Native = native;
-                                session.Backend = native.Backend;
-                            }
-                        }
+                        return;
+                    }
 
-                        if (!stillCurrent)
-                        {
-                            return;
-                        }
-
+                    if (attempt == 0 && uptime.Elapsed.TotalSeconds < 4.0 && !string.IsNullOrEmpty(session.ExecutablePath))
+                    {
+                        attempt++;
+                        Process? fallbackProc = null;
                         try
                         {
-                            native.Run(session.Stop);
-                            return;
+                            fallbackProc = LaunchFurMarkProcess(
+                                session.ExecutablePath,
+                                session.WorkingDirectory,
+                                session.FallbackArguments);
                         }
-                        catch (Exception ex)
+                        catch
                         {
-                            SetError(session, "GPU-навантаження перервано: " + ex.Message);
-                            native.Dispose();
-                            native = null;
+                        }
 
+                        if (fallbackProc != null)
+                        {
+                            bool attached = false;
                             lock (_sync)
                             {
-                                if (ReferenceEquals(_session, session))
+                                if (ReferenceEquals(_session, session) && !session.Stop.IsSet)
                                 {
-                                    session.Native = null;
-                                    session.Backend = GpuBackend.None;
+                                    session.Process = fallbackProc;
+                                    attached = true;
                                 }
+                            }
+
+                            if (attached)
+                            {
+                                currentProcess = fallbackProc;
+                                continue;
+                            }
+
+                            try
+                            {
+                                if (!fallbackProc.HasExited)
+                                {
+                                    fallbackProc.Kill(entireProcessTree: true);
+                                }
+                            }
+                            catch
+                            {
+                            }
+                            finally
+                            {
+                                fallbackProc.Dispose();
+                            }
+                            return;
+                        }
+                    }
+
+                    string? logHint = ReadGeexLabLastError(session.WorkingDirectory);
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(_session, session))
+                        {
+                            session.Process = null;
+                            _session = null;
+                            _running = false;
+                            if (!string.IsNullOrWhiteSpace(logHint))
+                            {
+                                _lastError = $"FurMark 2 закрився (код {exitCode}): {logHint}";
+                            }
+                            else if (exitCode != 0 || uptime.Elapsed.TotalSeconds < 4.0)
+                            {
+                                _lastError = $"FurMark 2 закрився під час ініціалізації (код {exitCode}). Перевірте _geexlab.log у папці FurMark.";
                             }
                         }
                     }
-                }
 
-                if (!session.Stop.IsSet)
-                {
-                    RunCpuFallback(session);
+                    Interlocked.Exchange(ref _allocatedVramBytes, 0);
+                    try
+                    {
+                        session.Stop.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                    return;
                 }
             }
             catch (Exception ex)
             {
-                SetError(session, ex.Message);
-            }
-            finally
-            {
-                lock (_sync)
+                if (!session.Stop.IsSet)
                 {
-                    if (ReferenceEquals(session.Native, native))
+                    lock (_sync)
                     {
-                        session.Native = null;
+                        if (ReferenceEquals(_session, session))
+                        {
+                            session.Process = null;
+                            _session = null;
+                            _running = false;
+                            _lastError = ex.Message;
+                        }
+                    }
+                    Interlocked.Exchange(ref _allocatedVramBytes, 0);
+                }
+            }
+        }
+
+        private void StartCpuFallbackSession(GpuSession session)
+        {
+            session.Backend = GpuBackend.CpuFallback;
+            Thread fallbackThread = new Thread(() =>
+            {
+                using CpuStressor fallback = new CpuStressor(_fallbackThreads);
+                fallback.StartCpu();
+                try
+                {
+                    session.Stop.Wait();
+                }
+                finally
+                {
+                    fallback.StopCpu();
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "GpuStressor-CpuFallback"
+            };
+
+            session.Watcher = fallbackThread;
+            fallbackThread.Start();
+        }
+
+        private static string? ReadGeexLabLastError(string furMarkDir)
+        {
+            try
+            {
+                string logPath = Path.Combine(furMarkDir, "_geexlab.log");
+                if (!File.Exists(logPath)) return null;
+
+                string[] lines = File.ReadAllLines(logPath);
+                for (int i = lines.Length - 1; i >= Math.Max(0, lines.Length - 25); i--)
+                {
+                    string line = lines[i].Trim();
+                    if (line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("fail", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("unknown", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return line;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
+        private static string? FindFurMarkExecutable()
+        {
+            string? dir = AppContext.BaseDirectory;
+            for (int depth = 0; depth < 8 && !string.IsNullOrEmpty(dir); depth++)
+            {
+                if (Directory.GetParent(dir) == null)
+                {
+                    break;
+                }
+
+                string directExe = Path.Combine(dir, "furmark.exe");
+                if (File.Exists(directExe))
+                {
+                    return Path.GetFullPath(directExe);
+                }
+
+                string toolsDir = Path.Combine(dir, "Tools");
+                if (Directory.Exists(toolsDir))
+                {
+                    string? foundInTools = SearchExeRecursive(toolsDir, "furmark.exe");
+                    if (foundInTools != null)
+                    {
+                        return foundInTools;
                     }
                 }
 
-                native?.Dispose();
+                try
+                {
+                    foreach (string subDir in Directory.EnumerateDirectories(dir, "FurMark*", SearchOption.TopDirectoryOnly))
+                    {
+                        string? foundInSub = SearchExeRecursive(subDir, "furmark.exe");
+                        if (foundInSub != null)
+                        {
+                            return foundInSub;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                dir = Directory.GetParent(dir)?.FullName;
             }
+
+            return null;
         }
 
-        private void RunCpuFallback(GpuSession session)
+        private static string? SearchExeRecursive(string rootDirectory, string fileName)
         {
-            lock (_sync)
-            {
-                session.Backend = GpuBackend.CpuFallback;
-            }
-
-            using CpuStressor fallback = new CpuStressor(_fallbackThreads);
-            fallback.StartCpu();
             try
             {
-                session.Stop.Wait();
+                foreach (string file in Directory.EnumerateFiles(rootDirectory, fileName, SearchOption.AllDirectories))
+                {
+                    return Path.GetFullPath(file);
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
+        private static void DetectPrimaryAdapter(out string name, out ulong dedicatedVram)
+        {
+            name = "Hardware GPU";
+            dedicatedVram = 0;
+            IntPtr factory = IntPtr.Zero;
+
+            try
+            {
+                Guid iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+                if (CreateDXGIFactory1(ref iidFactory1, out factory) < 0 || factory == IntPtr.Zero)
+                {
+                    return;
+                }
+
+                EnumAdapters1Delegate enumAdapters = GetDelegate<EnumAdapters1Delegate>(factory, 12);
+                ulong maxVram = 0;
+
+                for (uint index = 0; ; index++)
+                {
+                    if (enumAdapters(factory, index, out IntPtr adapter) < 0 || adapter == IntPtr.Zero)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        GetDesc1Delegate getDesc = GetDelegate<GetDesc1Delegate>(adapter, 10);
+                        if (getDesc(adapter, out DxgiAdapterDesc1 desc) >= 0)
+                        {
+                            bool isSoftware = (desc.Flags & 2u) != 0;
+                            if (!isSoftware && desc.DedicatedVideoMemory > maxVram)
+                            {
+                                maxVram = desc.DedicatedVideoMemory;
+                                name = (desc.Description ?? string.Empty).Trim();
+                                dedicatedVram = maxVram;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ReleaseObject(adapter);
+                    }
+                }
+            }
+            catch
+            {
             }
             finally
             {
-                fallback.StopCpu();
+                ReleaseObject(factory);
             }
         }
 
-        private void SetError(GpuSession session, string message)
+        private static T GetDelegate<T>(IntPtr comObject, int slot) where T : Delegate
         {
-            lock (_sync)
+            IntPtr vtbl = Marshal.ReadIntPtr(comObject);
+            IntPtr methodPtr = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+            return Marshal.GetDelegateForFunctionPointer<T>(methodPtr);
+        }
+
+        private static void ReleaseObject(IntPtr comObject)
+        {
+            if (comObject == IntPtr.Zero) return;
+            try
             {
-                if (ReferenceEquals(_session, session))
-                {
-                    _lastError = message;
-                }
+                GetDelegate<ReleaseDelegate>(comObject, 2)(comObject);
             }
+            catch
+            {
+            }
+        }
+
+        private void OnHostProcessExit(object? sender, EventArgs e)
+        {
+            StopGpu();
         }
 
         public void Dispose()
@@ -295,421 +617,54 @@ namespace WorkstationControlServer.StressTest
                 _disposed = true;
             }
 
+            AppDomain.CurrentDomain.ProcessExit -= OnHostProcessExit;
             StopGpu();
         }
 
         private sealed class GpuSession
         {
-            public GpuSession(bool allowNativeGpu)
+            public GpuSession(GpuWorkloadMode mode)
             {
-                AllowNativeGpu = allowNativeGpu;
+                Mode = mode;
             }
 
             public readonly ManualResetEventSlim Stop = new ManualResetEventSlim(false);
-            public readonly bool AllowNativeGpu;
-            public Thread? Worker;
-            public NativeGpuLoad? Native;
+            public readonly GpuWorkloadMode Mode;
+            public string ExecutablePath = string.Empty;
+            public string WorkingDirectory = string.Empty;
+            public string PrimaryArguments = string.Empty;
+            public string FallbackArguments = string.Empty;
+            public Process? Process;
+            public Thread? Watcher;
             public GpuBackend Backend;
         }
 
-        /// <summary>
-        /// Мінімальна обгортка над D3D11 через сирі COM-vtable-покажчики,
-        /// щоб не тягнути в проєкт сторонні DirectX-бібліотеки.
-        /// </summary>
-        private sealed class NativeGpuLoad : IDisposable
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DxgiAdapterDesc1
         {
-            private const uint FeatureLevel11_0 = 0xB000;
-            private const uint DriverTypeHardware = 1;
-            private const uint SdkVersion = 7;
-            private const int ElementCount = 256 * 1024;
-            private const int ElementStride = 16;
-            private const int ThreadsPerGroup = 64;
-            private const int DeviceCheckInterval = 64;
-
-            // Слоти vtable (0..2 займає IUnknown).
-            private const int SlotCreateBuffer = 3;
-            private const int SlotCreateUnorderedAccessView = 8;
-            private const int SlotCreateComputeShader = 18;
-            private const int SlotGetDeviceRemovedReason = 39;
-            private const int SlotDispatch = 41;
-            private const int SlotCssSetUnorderedAccessViews = 68;
-            private const int SlotCssSetShader = 69;
-            private const int SlotFlush = 111;
-
-            private const uint BindUnorderedAccess = 0x80;
-            private const uint ResourceMiscStructured = 0x40;
-            private const uint UavDimensionBuffer = 1;
-
-            private const string ShaderSource = @"
-RWStructuredBuffer<float4> gData : register(u0);
-
-[numthreads(64, 1, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID)
-{
-    float4 v = gData[tid.x];
-    [unroll]
-    for (int i = 0; i < 32; i++)
-    {
-        v = sin(v * 3.14159265 + 0.5) * cos(v.wzyx * 1.61803399 + 0.25);
-        v = v + sqrt(abs(v) + 1.0);
-        v = frac(v);
-    }
-    gData[tid.x] = v;
-}
-";
-
-            private readonly IntPtr _device;
-            private readonly IntPtr _context;
-            private readonly CreateBufferDelegate _createBuffer;
-            private readonly CreateUnorderedAccessViewDelegate _createUav;
-            private readonly CreateComputeShaderDelegate _createComputeShader;
-            private readonly CssSetShaderDelegate _setShader;
-            private readonly CssSetUnorderedAccessViewsDelegate _setUav;
-            private readonly DispatchDelegate _dispatch;
-            private readonly FlushDelegate _flush;
-            private readonly GetDeviceRemovedReasonDelegate _getDeviceRemovedReason;
-
-            private IntPtr _shader;
-            private IntPtr _buffer;
-            private IntPtr _uav;
-            private bool _disposed;
-
-            public GpuBackend Backend { get; }
-
-            private NativeGpuLoad(IntPtr device, IntPtr context)
-            {
-                _device = device;
-                _context = context;
-                Backend = GpuBackend.Direct3D11;
-
-                _createBuffer = GetDelegate<CreateBufferDelegate>(device, SlotCreateBuffer);
-                _createUav = GetDelegate<CreateUnorderedAccessViewDelegate>(device, SlotCreateUnorderedAccessView);
-                _createComputeShader = GetDelegate<CreateComputeShaderDelegate>(device, SlotCreateComputeShader);
-                _getDeviceRemovedReason = GetDelegate<GetDeviceRemovedReasonDelegate>(device, SlotGetDeviceRemovedReason);
-                _dispatch = GetDelegate<DispatchDelegate>(context, SlotDispatch);
-                _setUav = GetDelegate<CssSetUnorderedAccessViewsDelegate>(context, SlotCssSetUnorderedAccessViews);
-                _setShader = GetDelegate<CssSetShaderDelegate>(context, SlotCssSetShader);
-                _flush = GetDelegate<FlushDelegate>(context, SlotFlush);
-            }
-
-            public static NativeGpuLoad? TryCreate()
-            {
-                IntPtr device = IntPtr.Zero;
-                IntPtr context = IntPtr.Zero;
-
-                int hr = D3D11CreateDevice(
-                    IntPtr.Zero,
-                    (int)DriverTypeHardware,
-                    IntPtr.Zero,
-                    0,
-                    new[] { (int)FeatureLevel11_0 },
-                    1,
-                    SdkVersion,
-                    out device,
-                    out _,
-                    out context);
-
-                if (hr < 0 || device == IntPtr.Zero || context == IntPtr.Zero)
-                {
-                    ReleaseObject(device);
-                    ReleaseObject(context);
-                    return null;
-                }
-
-                NativeGpuLoad load = new NativeGpuLoad(device, context);
-                try
-                {
-                    load.Initialize();
-                    return load;
-                }
-                catch
-                {
-                    load.Dispose();
-                    throw;
-                }
-            }
-
-            private void Initialize()
-            {
-                IntPtr code = IntPtr.Zero;
-                IntPtr errors = IntPtr.Zero;
-                try
-                {
-                    byte[] source = Encoding.ASCII.GetBytes(ShaderSource);
-                    int hr = D3DCompile(
-                        source,
-                        (nuint)source.Length,
-                        "GpuStress.hlsl",
-                        IntPtr.Zero,
-                        IntPtr.Zero,
-                        "CSMain",
-                        "cs_5_0",
-                        0,
-                        0,
-                        out code,
-                        out errors);
-
-                    if (hr < 0 || code == IntPtr.Zero)
-                    {
-                        string details = ReadBlobText(errors) ?? ("HRESULT 0x" + hr.ToString("X8"));
-                        throw new InvalidOperationException("Не вдалося скомпілювати compute-шейдер: " + details);
-                    }
-
-                    IntPtr codePointer = GetBlobPointer(code);
-                    nuint codeSize = GetBlobSize(code);
-                    hr = _createComputeShader(_device, codePointer, codeSize, IntPtr.Zero, out _shader);
-                    if (hr < 0 || _shader == IntPtr.Zero)
-                    {
-                        throw new InvalidOperationException("Не вдалося створити compute-шейдер: 0x" + hr.ToString("X8"));
-                    }
-
-                    BufferDesc bufferDesc = new BufferDesc
-                    {
-                        ByteWidth = (uint)(ElementCount * ElementStride),
-                        Usage = 0, // D3D11_USAGE_DEFAULT
-                        BindFlags = BindUnorderedAccess,
-                        CpuAccessFlags = 0,
-                        MiscFlags = ResourceMiscStructured,
-                        StructureByteStride = ElementStride
-                    };
-
-                    hr = _createBuffer(_device, ref bufferDesc, IntPtr.Zero, out _buffer);
-                    if (hr < 0 || _buffer == IntPtr.Zero)
-                    {
-                        throw new InvalidOperationException("Не вдалося створити GPU-буфер: 0x" + hr.ToString("X8"));
-                    }
-
-                    UnorderedAccessViewDesc uavDesc = new UnorderedAccessViewDesc
-                    {
-                        Format = 0, // DXGI_FORMAT_UNKNOWN
-                        ViewDimension = UavDimensionBuffer,
-                        FirstElement = 0,
-                        NumElements = ElementCount,
-                        Flags = 0
-                    };
-
-                    hr = _createUav(_device, _buffer, ref uavDesc, out _uav);
-                    if (hr < 0 || _uav == IntPtr.Zero)
-                    {
-                        throw new InvalidOperationException("Не вдалося створити UAV: 0x" + hr.ToString("X8"));
-                    }
-
-                    _setShader(_context, _shader, IntPtr.Zero, 0);
-                    _setUav(_context, 0, 1, ref _uav, IntPtr.Zero);
-                }
-                finally
-                {
-                    ReleaseBlob(code);
-                    ReleaseBlob(errors);
-                }
-            }
-
-            /// <summary>
-            /// Виконує dispatch-виклики, доки не спрацює флаг зупинки.
-            /// Періодично перевіряє, чи не втрачено GPU-пристрій (TDR).
-            /// </summary>
-            public void Run(ManualResetEventSlim stopEvent)
-            {
-                uint groupCount = (uint)(ElementCount / ThreadsPerGroup);
-                int checkCounter = 0;
-
-                while (!stopEvent.IsSet)
-                {
-                    _dispatch(_context, groupCount, 1, 1);
-                    _flush(_context);
-
-                    checkCounter++;
-                    if (checkCounter >= DeviceCheckInterval)
-                    {
-                        checkCounter = 0;
-                        int reason = _getDeviceRemovedReason(_device);
-                        if (reason != 0)
-                        {
-                            throw new InvalidOperationException("GPU-пристрій втрачено: 0x" + reason.ToString("X8"));
-                        }
-                    }
-                }
-            }
-
-            public void Dispose()
-            {
-                if (_disposed) return;
-                _disposed = true;
-
-                ReleaseObject(_uav);
-                ReleaseObject(_buffer);
-                ReleaseObject(_shader);
-                ReleaseObject(_context);
-                ReleaseObject(_device);
-                _uav = IntPtr.Zero;
-                _buffer = IntPtr.Zero;
-                _shader = IntPtr.Zero;
-            }
-
-            private static IntPtr GetVtblMethod(IntPtr comObject, int slot)
-            {
-                IntPtr vtbl = Marshal.ReadIntPtr(comObject);
-                return Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
-            }
-
-            private static T GetDelegate<T>(IntPtr comObject, int slot) where T : Delegate
-            {
-                return Marshal.GetDelegateForFunctionPointer<T>(GetVtblMethod(comObject, slot));
-            }
-
-            private static void ReleaseObject(IntPtr comObject)
-            {
-                if (comObject == IntPtr.Zero) return;
-                try
-                {
-                    ReleaseDelegate release = GetDelegate<ReleaseDelegate>(comObject, 2);
-                    release(comObject);
-                }
-                catch
-                {
-                    // Звільнення не повинно кидати виняток.
-                }
-            }
-
-            private static IntPtr GetBlobPointer(IntPtr blob)
-            {
-                GetBufferPointerDelegate getPointer = GetDelegate<GetBufferPointerDelegate>(blob, 3);
-                return getPointer(blob);
-            }
-
-            private static nuint GetBlobSize(IntPtr blob)
-            {
-                GetBufferSizeDelegate getSize = GetDelegate<GetBufferSizeDelegate>(blob, 4);
-                return getSize(blob);
-            }
-
-            private static string? ReadBlobText(IntPtr blob)
-            {
-                if (blob == IntPtr.Zero) return null;
-                try
-                {
-                    IntPtr pointer = GetBlobPointer(blob);
-                    nuint size = GetBlobSize(blob);
-                    if (pointer == IntPtr.Zero || size == 0) return null;
-
-                    int length = (int)Math.Min((ulong)size, 64UL * 1024);
-                    byte[] bytes = new byte[length];
-                    Marshal.Copy(pointer, bytes, 0, length);
-                    return Encoding.UTF8.GetString(bytes).TrimEnd('\0').Trim();
-                }
-                catch
-                {
-                    return null;
-                }
-            }
-
-            private static void ReleaseBlob(IntPtr blob)
-            {
-                ReleaseObject(blob);
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct BufferDesc
-            {
-                public uint ByteWidth;
-                public uint Usage;
-                public uint BindFlags;
-                public uint CpuAccessFlags;
-                public uint MiscFlags;
-                public uint StructureByteStride;
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct UnorderedAccessViewDesc
-            {
-                public uint Format;
-                public uint ViewDimension;
-                public uint FirstElement;
-                public uint NumElements;
-                public uint Flags;
-            }
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate int CreateBufferDelegate(
-                IntPtr self,
-                ref BufferDesc desc,
-                IntPtr initialData,
-                out IntPtr buffer);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate int CreateUnorderedAccessViewDelegate(
-                IntPtr self,
-                IntPtr resource,
-                ref UnorderedAccessViewDesc desc,
-                out IntPtr view);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate int CreateComputeShaderDelegate(
-                IntPtr self,
-                IntPtr bytecode,
-                nuint bytecodeLength,
-                IntPtr classLinkage,
-                out IntPtr shader);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate void CssSetShaderDelegate(
-                IntPtr self,
-                IntPtr shader,
-                IntPtr classInstances,
-                uint numClassInstances);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate void CssSetUnorderedAccessViewsDelegate(
-                IntPtr self,
-                uint startSlot,
-                uint numUavs,
-                ref IntPtr uav,
-                IntPtr initialCounts);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate void DispatchDelegate(IntPtr self, uint x, uint y, uint z);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate void FlushDelegate(IntPtr self);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate int GetDeviceRemovedReasonDelegate(IntPtr self);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate uint ReleaseDelegate(IntPtr self);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate IntPtr GetBufferPointerDelegate(IntPtr self);
-
-            [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-            private delegate nuint GetBufferSizeDelegate(IntPtr self);
-
-            [DllImport("d3d11.dll")]
-            private static extern int D3D11CreateDevice(
-                IntPtr adapter,
-                int driverType,
-                IntPtr software,
-                uint flags,
-                [In] int[] featureLevels,
-                uint featureLevelCount,
-                uint sdkVersion,
-                out IntPtr device,
-                out int featureLevel,
-                out IntPtr immediateContext);
-
-            [DllImport("d3dcompiler_47.dll", CallingConvention = CallingConvention.StdCall)]
-            private static extern int D3DCompile(
-                [In] byte[] source,
-                nuint sourceSize,
-                [MarshalAs(UnmanagedType.LPStr)] string sourceName,
-                IntPtr defines,
-                IntPtr include,
-                [MarshalAs(UnmanagedType.LPStr)] string entryPoint,
-                [MarshalAs(UnmanagedType.LPStr)] string target,
-                uint flags1,
-                uint flags2,
-                out IntPtr code,
-                out IntPtr errorMessages);
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string Description;
+            public uint VendorId;
+            public uint DeviceId;
+            public uint SubSysId;
+            public uint Revision;
+            public nuint DedicatedVideoMemory;
+            public nuint DedicatedSystemMemory;
+            public nuint SharedSystemMemory;
+            public long AdapterLuid;
+            public uint Flags;
         }
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int EnumAdapters1Delegate(IntPtr self, uint adapter, out IntPtr ppAdapter);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int GetDesc1Delegate(IntPtr self, out DxgiAdapterDesc1 desc);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate uint ReleaseDelegate(IntPtr self);
+
+        [DllImport("dxgi.dll")]
+        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
     }
 }

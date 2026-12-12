@@ -168,7 +168,8 @@ namespace WorkstationControlServer.Communication
                 session_sec = Math.Max(0, sessionSeconds),
                 max_cpu_temp = stats.MaxCpuTemperature,
                 max_gpu_temp = stats.MaxGpuTemperature,
-                avg_cpu_load = Math.Round(stats.AvgCpuLoad, 1)
+                avg_cpu_load = Math.Round(stats.AvgCpuLoad, 1),
+                avg_gpu_load = Math.Round(stats.AvgGpuLoad, 1)
             };
 
             return JsonSerializer.Serialize(result, JsonOptions);
@@ -486,7 +487,33 @@ namespace WorkstationControlServer.Communication
                         return true;
 
                     case "stress_stop":
-                        command = new EspCommand { Type = EspCommandType.StressStop };
+                        // target необов'язковий: без нього зупиняємо все,
+                        // з ним - лише названий тест (перемикач на ESP).
+                        if (root.TryGetProperty("target", out JsonElement stopTarget))
+                        {
+                            if (stopTarget.ValueKind != JsonValueKind.String)
+                            {
+                                error = "bad stress target";
+                                return false;
+                            }
+
+                            string stopName = (stopTarget.GetString() ?? string.Empty).Trim().ToUpperInvariant();
+                            if (stopName != StressManager.TargetCpu &&
+                                stopName != StressManager.TargetGpu &&
+                                stopName != StressManager.TargetRam &&
+                                stopName != StressManager.TargetAll)
+                            {
+                                error = "bad stress target";
+                                return false;
+                            }
+
+                            command = new EspCommand { Type = EspCommandType.StressStop, Action = stopName };
+                        }
+                        else
+                        {
+                            command = new EspCommand { Type = EspCommandType.StressStop };
+                        }
+
                         return true;
 
                     case "session_reset":

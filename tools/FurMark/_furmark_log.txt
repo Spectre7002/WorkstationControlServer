@@ -1,0 +1,72 @@
+(17:53:09:109)	FurMark 2.11.0.4 (build: Oct 26 2026@16:22:04)
+(17:53:09:109)	(c)2007-2026 Geeks3D
+(17:53:09:109)	homepage: https://www.geeks3d.com/furmark/
+(17:53:09:109)	discord server : https://geeks3d.com/discord/
+(17:53:09:109)	FurMark (GeeXLab engine) initialization...
+(17:53:09:109)	command line: D:\WorkstationControlServer\Tools\FurMark\furmark.exe --demo furmark-vk --width 1920 --height 1080 
+(17:53:09:109)	FurMark home directory: D:\WorkstationControlServer\Tools\FurMark\
+(17:53:09:109)	[stb] STB image loader. Supported formats: *.JPEG, *.PNG, *.TGA, *.BMP, *.PSD, *.GIF, *.HDR, *.PIC
+(17:53:09:109)	[tinyexr] EXR image loader.
+(17:53:09:109)	[lib3ds] Lib3ds loader (core plugin).
+(17:53:09:109)	[ObjLoaderV1] OBJ 3D loader (core plugin).
+(17:53:09:109)	[ObjLoaderV2] OBJ loader based on Tiny OBJ Loader (core plugin).
+(17:53:09:109)	[STL] STL (StereoLithography) 3D loader (core plugin).
+(17:53:09:109)	[glTF] glTF 3D loader (core plugin).
+(17:53:09:109)	[SQLite3] SQLite3 version 3.54.1
+(17:53:09:109)	GraphX Core 0.62.1.0 (codename: Dirac) initialization ok.
+(17:53:09:109)	Windows version: Windows 11 build 26200
+(17:53:09:109)	HW platform type: PC
+(17:53:09:109)	SW platform type: Windows 64-bit
+(17:53:09:110)	[GpuMonitor] Operating system detected: Windows 11 build 26200
+(17:53:09:630)	[GpuMonitor] ADLX - num_adlx_gpus: 1
+(17:53:09:630)	[GpuMonitor] ADLX - VendorId: 1002
+(17:53:09:630)	[GpuMonitor] ADLX - DeviceId: 7550
+(17:53:09:630)	[GpuMonitor] ADLX - revisionId: C3
+(17:53:09:630)	[GpuMonitor] ADLX - SubSystemId: 2425
+(17:53:09:630)	[GpuMonitor] ADLX - SubSystemVendorId: 1458
+(17:53:09:630)	[GpuMonitor] ADLX - UniqueId: 768
+(17:53:09:630)	[GpuMonitor] ADLX - ASIC family: ASIC_RADEON
+(17:53:09:630)	[GpuMonitor] ADLX - GPU type: DISCRETE
+(17:53:09:630)	[GpuMonitor] ADLX - Name: AMD Radeon RX 9070
+(17:53:09:630)	[GpuMonitor] ADLX - PNP String: PCI\VEN_1002&DEV_7550&SUBSYS_24251458&REV_C3\6&60B3391&0&00000008
+(17:53:09:630)	[GpuMonitor] ADLX - DriverPath: {4d36e968-e325-11ce-bfc1-08002be10318}\0000
+(17:53:09:631)	[GpuMonitor] ADLX - Total VRAM: 16304 MB
+(17:53:09:631)	[GpuMonitor] ADLX - VRAM type: GDDR6
+(17:53:09:631)	[GpuMonitor] ADLX - BIOS part number: 113-R9070GOA-F1
+(17:53:09:631)	[GpuMonitor] ADLX - BIOS version: 023.008.000.068
+(17:53:09:631)	[GpuMonitor] ADLX - BIOS date: 2024/12/03 21:08
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 usage: 0.0 %
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 clocks - core: 0.0 MHz, mem: 155.0 MHz
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 temperatures - GPU core: 30.0 °C, GPU hotspot: 32.0 °C, VRAM: 54.0 °C, Intake: -1.0 °C
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 power - total board power: 16.0 W, chip power: -1.0 MHz
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 fan speed: 0.0 RPM (0.0 %)
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 VRAM usage: 1705 MB
+(17:53:09:665)	[GpuMonitor] ADLX - GPU 0 voltage: 0.0 V
+(17:53:09:665)	[GpuMonitor] ADLX - initialization OK
+(17:53:09:666)	[GpuMonitor] Num GPUs detected: 1
+(17:53:09:666)	[GpuMonitor] > GPU0
+(17:53:09:666)	[GpuMonitor]   - name: AMD Radeon RX 9070
+(17:53:09:666)	[GpuMonitor]   - PCI codes: 0x1002-0x7550
+(17:53:09:666)	[GpuMonitor]   - Bus ID: 3
+(17:53:09:666)	[GpuMonitor]   - VBIOS: 023.008.000.068/113-R9070GOA-F1 (2024/12/03 21:08)
+(17:53:09:666)	[GpuMonitor]   - core temperature: 30 degC
+(17:53:09:666)	[GpuMonitor]   - driver: AMD Software: Adrenalin Edition 26.11.2
+(17:53:09:666)	[Vulkan2] Vulkan renderer plugin (Windows, Linux)
+(17:53:09:693)	[Vulkan2] instance API version: 4198400 (Vulkan 1.1)
+(17:53:09:872)	[Vulkan2] [ GPU 0 ]--------------------------------------
+(17:53:09:872)	[Vulkan2] - name: AMD Radeon RX 9070
+(17:53:09:872)	[Vulkan2] - PCI-ID: 1002-7550
+(17:53:09:872)	[Vulkan2] - Vulkan API version: 1.4.359
+(17:53:09:872)	[Vulkan2] - Device extensions: 224
+(17:53:10:074)	FurMark (GeeXLab engine) started ok.
+(17:53:10:074)	system DPI: 96
+(17:53:10:106)	3D window size: 1936 x 1119
+(17:53:10:123)	current DPI: xdpi(96), ydpi(96) - DPI scale: 1.0
+(17:53:10:133)	[Vulkan2] Vulkan renderer plugin (Windows, Linux)
+(17:53:10:139)	[Vulkan2] instance API version: 4198400 (Vulkan 1.1)
+(17:53:10:165)	[Vulkan2] [ GPU 0 ]--------------------------------------
+(17:53:10:165)	[Vulkan2] - name: AMD Radeon RX 9070
+(17:53:10:165)	[Vulkan2] - PCI-ID: 1002-7550
+(17:53:10:165)	[Vulkan2] - Vulkan API version: 1.4.359
+(17:53:10:165)	[Vulkan2] - Device extensions: 224
+(17:53:10:354)	[ArtifactScanner] Artifact scanner for GPU stability checking.

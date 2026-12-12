@@ -7,7 +7,7 @@
 #include "AppSerial.hpp"
 
 static constexpr uint32_t PC_OFFLINE_MS = 3000;
-static constexpr uint8_t TELEMETRY_HISTORY_LEN = 80;
+static constexpr uint16_t TELEMETRY_HISTORY_LEN = 300;
 
 // ПК надсилає "tele" і "stress" окремими пакетами, а на вкладці "all" -
 // обидва. Щоб графік не прокручувався вдвічі швидше, історію додаємо
@@ -17,10 +17,20 @@ static constexpr uint32_t TELEMETRY_HISTORY_MIN_MS = 900;
 // Статичні кільцеві буфери живуть поза heap і не виділяються на кожен замір.
 static uint8_t cpu_temp_history[TELEMETRY_HISTORY_LEN] = { 0 };
 static uint8_t gpu_temp_history[TELEMETRY_HISTORY_LEN] = { 0 };
-static uint8_t telemetry_history_count = 0;
-static uint8_t telemetry_history_index = 0;
+static uint8_t cpu_load_history[TELEMETRY_HISTORY_LEN] = { 0 };
+static uint8_t gpu_load_history[TELEMETRY_HISTORY_LEN] = { 0 };
+static uint8_t ram_load_history[TELEMETRY_HISTORY_LEN] = { 0 };
+static uint16_t telemetry_history_count = 0;
+static uint16_t telemetry_history_index = 0;
 static uint32_t telemetry_history_last_ms = 0;
 static bool telemetry_history_has_sample = false;
+
+// Останній session_sec ІЗ ПАКЕТА stress. Пакети tele цього поля не містять
+// і не мають його затирати, інакше скидання сеансу на ПК, поки ESP була
+// на іншій вкладці, лишилось би непоміченим.
+static int telemetry_session_sec = -1;
+static int session_cpu_peak = 0;
+static int session_gpu_peak = 0;
 
 void copyUtf8(char* dst, size_t dstSize, const char* src)
 {
@@ -121,9 +131,15 @@ void AppState::setTelemetry(const TelemetryView& view)
     // ПК скинув сеанс: session_sec у пакеті stress починається з нуля.
     // Пакети tele не містять поля stress і не мають впливати на історію.
     bool sessionPacket = view.stress[0] != '\0';
-    bool sessionRestarted = sessionPacket &&
-                            _data.tele.sessionSec > 0 &&
-                            view.sessionSec < _data.tele.sessionSec;
+    bool sessionRestarted = false;
+    if (sessionPacket)
+    {
+        if (telemetry_session_sec >= 0 && view.sessionSec < telemetry_session_sec)
+        {
+            sessionRestarted = true;
+        }
+        telemetry_session_sec = view.sessionSec;
+    }
 
     _data.tele = view;
     _data.tele.seq = nextSeq;
@@ -133,10 +149,23 @@ void AppState::setTelemetry(const TelemetryView& view)
         telemetry_history_count = 0;
         telemetry_history_index = 0;
         telemetry_history_has_sample = false;
+        session_cpu_peak = 0;
+        session_gpu_peak = 0;
     }
 
+    // Пік — максимум за весь сеанс, а не за видиме вікно графіка.
+    // ПК рахує його сам (max_cpu_temp/max_gpu_temp), але пакети tele
+    // цих полів не містять, тому плата тримає максимум і по них.
+    int cpuPeak = max(session_cpu_peak, max(view.cpuTemp, view.maxCpuTemp));
+    int gpuPeak = max(session_gpu_peak, max(view.gpuTemp, view.maxGpuTemp));
+    session_cpu_peak = max(0, cpuPeak);
+    session_gpu_peak = max(0, gpuPeak);
+    _data.tele.maxCpuTemp = session_cpu_peak;
+    _data.tele.maxGpuTemp = session_gpu_peak;
+
     // Один замір на секунду: пакети tele і stress можуть прийти майже
-    // одночасно, а кільцевий буфер має лишатися 80-секундним вікном.
+    // одночасно, а кільцевий буфер має лишатися 300-секундним вікном,
+    // як SessionStats.DefaultHistoryCapacity на ПК.
     uint32_t now = millis();
     if (!telemetry_history_has_sample ||
         (uint32_t)(now - telemetry_history_last_ms) >= TELEMETRY_HISTORY_MIN_MS)
@@ -145,6 +174,12 @@ void AppState::setTelemetry(const TelemetryView& view)
             view.cpuTemp > 0 ? (uint8_t)min(view.cpuTemp, 255) : 0;
         gpu_temp_history[telemetry_history_index] =
             view.gpuTemp > 0 ? (uint8_t)min(view.gpuTemp, 255) : 0;
+        cpu_load_history[telemetry_history_index] =
+            (uint8_t)(view.cpuLoad < 0 ? 0 : min(view.cpuLoad, 100));
+        gpu_load_history[telemetry_history_index] =
+            (uint8_t)(view.gpuLoad < 0 ? 0 : min(view.gpuLoad, 100));
+        ram_load_history[telemetry_history_index] =
+            (uint8_t)(view.ramPct < 0 ? 0 : min(view.ramPct, 100));
 
         telemetry_history_last_ms = now;
         telemetry_history_has_sample = true;
@@ -405,20 +440,25 @@ void AppState::snapshot(AppSnapshot* out)
     {
         out->cpuTempHistoryCount = 0;
         out->gpuTempHistoryCount = 0;
+        out->loadHistoryCount = 0;
     }
     else
     {
-        uint8_t start = telemetry_history_count < TELEMETRY_HISTORY_LEN
+        uint16_t start = telemetry_history_count < TELEMETRY_HISTORY_LEN
             ? 0
             : telemetry_history_index;
-        for (uint8_t i = 0; i < telemetry_history_count; i++)
+        for (uint16_t i = 0; i < telemetry_history_count; i++)
         {
-            uint8_t position = (start + i) % TELEMETRY_HISTORY_LEN;
+            uint16_t position = (start + i) % TELEMETRY_HISTORY_LEN;
             out->cpuTempHistory[i] = cpu_temp_history[position];
             out->gpuTempHistory[i] = gpu_temp_history[position];
+            out->cpuLoadHistory[i] = cpu_load_history[position];
+            out->gpuLoadHistory[i] = gpu_load_history[position];
+            out->ramLoadHistory[i] = ram_load_history[position];
         }
         out->cpuTempHistoryCount = telemetry_history_count;
         out->gpuTempHistoryCount = telemetry_history_count;
+        out->loadHistoryCount = telemetry_history_count;
     }
     unlock();
 }

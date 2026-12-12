@@ -48,6 +48,11 @@ static constexpr uint32_t COL_TEMP_OK = 0x4ADE80;    // < 65 °C
 static constexpr uint32_t COL_TEMP_WARN = 0xFACC15;  // 65..82 °C
 static constexpr uint32_t COL_TEMP_CRIT = 0xF87171;  // >= порога компонента
 
+// Кольори серій графіків — як ColorSeries* у Form1.cs на ПК.
+static constexpr uint32_t COL_SERIES_CPU = 0xFF4500;  // OrangeRed,     RGB565 0xFA20
+static constexpr uint32_t COL_SERIES_GPU = 0x1E90FF;  // DodgerBlue,    RGB565 0x1C9F
+static constexpr uint32_t COL_SERIES_RAM = 0x3CB371;  // MediumSeaGreen, RGB565 0x3D8E
+
 static constexpr int CPU_TEMP_CRIT = 83;
 static constexpr int GPU_TEMP_CRIT = 80;
 
@@ -121,6 +126,19 @@ static int appendTemp(char* text, size_t size, int pos, int temp, int critThresh
     return clampPos(pos + written, size);
 }
 
+// Температура для шапки графіка: 0 означає "датчика немає".
+static void formatTemp(char* out, size_t size, int value, const char* missing)
+{
+    if (value > 0)
+    {
+        snprintf(out, size, "%d °C", value);
+    }
+    else
+    {
+        snprintf(out, size, "%s", missing);
+    }
+}
+
 enum Screen : uint8_t
 {
     SCR_MONITOR = 0,
@@ -165,14 +183,40 @@ static lv_obj_t* s_sessionTime = nullptr;
 static lv_obj_t* s_sessionMaxCpu = nullptr;
 static lv_obj_t* s_sessionMaxGpu = nullptr;
 static lv_obj_t* s_sessionAvgCpu = nullptr;
+static lv_obj_t* s_sessionAvgGpu = nullptr;
 
-// Fullscreen temperature chart
+// Fullscreen chart: temperatures CPU+GPU or loads CPU+GPU+RAM.
+enum ChartKind : uint8_t
+{
+    CHART_TEMP = 0,
+    CHART_LOAD
+};
+
+// Геометрія повноекранного графіка на 480x320.
+// 56 px зліва - підписи осі Y з одиницями ("100 °C"), 50 px справа -
+// цифри біля крайніх точок, 26 px знизу - підписи осі X.
+static constexpr int32_t CHART_X = 56;
+static constexpr int32_t CHART_Y = 62;
+static constexpr int32_t CHART_W = 370;
+static constexpr int32_t CHART_H = 232;
+static constexpr int32_t CHART_VAL_X = CHART_X + CHART_W + 3;
+static constexpr int32_t CHART_VAL_W = 50;
+static constexpr int32_t CHART_FONT_H = 18;  // line_height lv_font_ui_14
+static constexpr int32_t CHART_SERIES_MAX = 3;
+
 static lv_obj_t* s_fullscreenChartScreen = nullptr;
 static lv_obj_t* s_fullscreenChart = nullptr;
 static lv_obj_t* s_fullscreenChartTitle = nullptr;
-static lv_chart_series_t* s_fullscreenChartSeries = nullptr;
+static lv_obj_t* s_fullscreenChartStats = nullptr;
+static lv_chart_series_t* s_fullscreenChartSeries[CHART_SERIES_MAX] = { nullptr, nullptr, nullptr };
+// Маркер і підпис поточного значення біля крайньої точки кожної серії.
+static lv_obj_t* s_fullscreenChartDots[CHART_SERIES_MAX] = { nullptr, nullptr, nullptr };
+static lv_obj_t* s_fullscreenChartValues[CHART_SERIES_MAX] = { nullptr, nullptr, nullptr };
+// Власні підписи осей: lv_chart уміє лише голі числа, без "°C" і "%".
+static lv_obj_t* s_fullscreenChartYLabels[6] = { nullptr };
+static lv_obj_t* s_fullscreenChartXLabels[4] = { nullptr };
 static bool s_fullscreenChartMode = false;
-static bool s_fullscreenChartCpu = true;
+static ChartKind s_fullscreenChartKind = CHART_TEMP;
 
 static Screen s_active = SCR_MONITOR;
 static uint32_t s_lastRefresh = 0;
@@ -252,7 +296,7 @@ static void styleBar(lv_obj_t* bar, uint32_t color)
 static void refreshDashboard();
 static void refreshTests();
 static void refreshSession();
-static void openFullscreenChart(bool cpu);
+static void openFullscreenChart(ChartKind kind);
 static void refreshFullscreenChart();
 
 static void activateTab(Screen target, bool sendPage)
@@ -322,21 +366,67 @@ static void onTabClicked(lv_event_t* e)
     activateTab(target, true);
 }
 
+// Чи містить статус ПК ("CPU+GPU+RAM") рівно вказаний тест.
+static bool stressHasTarget(const char* status, const char* target)
+{
+    if (status == nullptr || target == nullptr || target[0] == '\0')
+    {
+        return false;
+    }
+
+    size_t len = strlen(target);
+    const char* pos = status;
+
+    while ((pos = strstr(pos, target)) != nullptr)
+    {
+        bool atStart = (pos == status) || (pos[-1] == '+');
+        bool atEnd = (pos[len] == '\0') || (pos[len] == '+');
+        if (atStart && atEnd)
+        {
+            return true;
+        }
+
+        pos += len;
+    }
+
+    return false;
+}
+
+static bool stressIsActive(const char* status, const char* target)
+{
+    if (target != nullptr && strcmp(target, "ALL") == 0)
+    {
+        return stressHasTarget(status, "CPU") &&
+               stressHasTarget(status, "GPU") &&
+               stressHasTarget(status, "RAM");
+    }
+
+    return stressHasTarget(status, target);
+}
+
 static void onStressClicked(lv_event_t* e)
 {
     const char* target = (const char*)lv_event_get_user_data(e);
-    if (target != nullptr)
+    if (target == nullptr)
     {
-        if (strcmp(target, "STOP") == 0)
-        {
-            g_link.sendStressStop();
-        }
-        else
-        {
-            g_link.sendStressStart(target);
-        }
-        logf("[UI] stress target=%s", target);
+        return;
     }
+
+    if (strcmp(target, "STOP") == 0)
+    {
+        g_link.sendStressStop();
+    }
+    else if (stressIsActive(s_snap.tele.stress, target))
+    {
+        // Повторне натискання на активний тест вимикає саме його.
+        g_link.sendStressStop(target);
+    }
+    else
+    {
+        g_link.sendStressStart(target);
+    }
+
+    logf("[UI] stress target=%s", target);
 }
 
 static void onSessionResetClicked(lv_event_t* e)
@@ -348,10 +438,9 @@ static void onSessionResetClicked(lv_event_t* e)
 
 static void onChartClicked(lv_event_t* e)
 {
-    const char* chart = (const char*)lv_event_get_user_data(e);
-    openFullscreenChart(chart != nullptr &&
-                        strcmp(chart, "CPU") == 0);
-    logf("[UI] chart=%s", chart != nullptr ? chart : "");
+    ChartKind kind = (ChartKind)(lv_uintptr_t)lv_event_get_user_data(e);
+    openFullscreenChart(kind);
+    logf("[UI] chart=%s", kind == CHART_LOAD ? "LOAD" : "TEMP");
 }
 
 // ---------- екрани ----------
@@ -379,6 +468,8 @@ static lv_obj_t* makeMetricRow(lv_obj_t* parent, const char* title, uint32_t col
     lv_obj_set_style_border_width(row, 0, 0);
     lv_obj_set_style_radius(row, 10, 0);
     lv_obj_set_style_pad_all(row, 8, 0);
+    // Підпис і значення на 2 px вище, щоб не липли до смуги завантаження.
+    lv_obj_set_style_pad_top(row, 6, 0);
     lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t* caption = makeLabel(row, &lv_font_ui_20, COL_TEXT);
@@ -394,7 +485,7 @@ static lv_obj_t* makeMetricRow(lv_obj_t* parent, const char* title, uint32_t col
 
     lv_obj_t* bar = lv_bar_create(row);
     lv_obj_set_width(bar, SCREEN_W - 16 - 16);
-    lv_obj_set_pos(bar, 0, 26);
+    lv_obj_set_pos(bar, 0, 28);
     styleBar(bar, color);
 
     *barOut = bar;
@@ -453,13 +544,13 @@ static void buildDashboard()
     lv_obj_set_pos(ramRow, 0, 116);
 
     // У контент-зоні вкладки лишається 218 px (234 - 2*8 padding).
-    // Три рядки по 54 із зазором 4 та панель мережі 40 px вкладаються
-    // рівно: 116 + 54 + 4 + 40 = 214.
+    // Три рядки по 54 із зазором 4 та панель мережі 52 px вкладаються
+    // рівно: 116 + 54 + 2 + 52 = 224 -> низ панелі на 266, до вкладок 5 px.
     lv_obj_t* netPanel = lv_obj_create(scr);
-    lv_obj_set_size(netPanel, SCREEN_W - 16, 40);
-    lv_obj_set_pos(netPanel, 0, 174);
+    lv_obj_set_size(netPanel, SCREEN_W - 16, 52);
+    lv_obj_set_pos(netPanel, 0, 172);
     stylePanel(netPanel);
-    lv_obj_set_style_pad_all(netPanel, 4, 0);
+    lv_obj_set_style_pad_all(netPanel, 2, 0);
 
     // Два окремі рядки: довга IP-адреса згори, ping і країна знизу.
     // Раніше все було в одному рядку і при довгих IPv6 накладалося.
@@ -467,9 +558,11 @@ static void buildDashboard()
     lv_label_set_text(s_netLabel, "Мережа: --");
     lv_obj_set_pos(s_netLabel, 0, 0);
 
+    // Другий рядок опущено під гліфи IP (line_height 26), інакше він
+    // ліпився до IP впритул; 28 + 18 = 46 влізає у внутрішні 48 px.
     s_netSpeed = makeLabel(netPanel, &lv_font_ui_14, COL_TEXT_DIM);
     lv_label_set_text(s_netSpeed, "");
-    lv_obj_set_pos(s_netSpeed, 0, 20);
+    lv_obj_set_pos(s_netSpeed, 0, 28);
 
     s_screen[SCR_MONITOR] = scr;
 }
@@ -482,7 +575,7 @@ static void buildTests()
     const int32_t gap = 8;
     const int32_t btnW = (SCREEN_W - 16 - gap) / 2;
     const int32_t btnH = 66;
-    const char* names[5] = { "CPU", "GPU", "RAM", "EXTREME", "STOP" };
+    const char* names[5] = { "CPU", "GPU", "RAM", "УСЕ", "STOP" };
     const char* targets[5] = { "CPU", "GPU", "RAM", "ALL", "STOP" };
 
     for (int i = 0; i < 5; i++)
@@ -537,20 +630,26 @@ static void buildSession()
     lv_label_set_text(s_sessionAvgCpu, "Середня CPU: --%");
     lv_obj_set_pos(s_sessionAvgCpu, 8, 88);
 
-    const int32_t btnW = (SCREEN_W - 16 - 8) / 2;
-    lv_obj_t* cpuChart = makeButton(scr, "Графік CPU",
-                                    &lv_font_ui_20, COL_PANEL, 56);
-    lv_obj_set_width(cpuChart, btnW);
-    lv_obj_set_pos(cpuChart, 0, 120);
-    lv_obj_add_event_cb(cpuChart, onChartClicked, LV_EVENT_CLICKED,
-                        (void*)"CPU");
+    // Права колонка: під Max GPU, на тій самій лінії, що й Середня CPU.
+    s_sessionAvgGpu = makeLabel(scr, &lv_font_ui_20, COL_TEXT);
+    lv_label_set_text(s_sessionAvgGpu, "Середня GPU: --%");
+    lv_obj_align(s_sessionAvgGpu, LV_ALIGN_TOP_RIGHT, -8, 88);
 
-    lv_obj_t* gpuChart = makeButton(scr, "Графік GPU",
-                                    &lv_font_ui_20, COL_PANEL, 56);
-    lv_obj_set_width(gpuChart, btnW);
-    lv_obj_set_pos(gpuChart, btnW + 8, 120);
-    lv_obj_add_event_cb(gpuChart, onChartClicked, LV_EVENT_CLICKED,
-                        (void*)"GPU");
+    const int32_t gap = 6;
+    const int32_t btnW = (SCREEN_W - 16 - gap) / 2;
+    lv_obj_t* tempChart = makeButton(scr, "Температура",
+                                     &lv_font_ui_20, COL_PANEL, 56);
+    lv_obj_set_width(tempChart, btnW);
+    lv_obj_set_pos(tempChart, 0, 120);
+    lv_obj_add_event_cb(tempChart, onChartClicked, LV_EVENT_CLICKED,
+                        (void*)(lv_uintptr_t)CHART_TEMP);
+
+    lv_obj_t* loadChart = makeButton(scr, "Навантаження",
+                                     &lv_font_ui_20, COL_PANEL, 56);
+    lv_obj_set_width(loadChart, btnW);
+    lv_obj_set_pos(loadChart, btnW + gap, 120);
+    lv_obj_add_event_cb(loadChart, onChartClicked, LV_EVENT_CLICKED,
+                        (void*)(lv_uintptr_t)CHART_LOAD);
 
     lv_obj_t* reset = makeButton(scr, "Скинути сеанс",
                                  &lv_font_ui_20, COL_DANGER, 32);
@@ -569,9 +668,9 @@ static void onFullscreenBack(lv_event_t* e)
     activateTab(SCR_SESSION, false);
 }
 
-static void openFullscreenChart(bool cpu)
+static void openFullscreenChart(ChartKind kind)
 {
-    s_fullscreenChartCpu = cpu;
+    s_fullscreenChartKind = kind;
     s_fullscreenChartMode = true;
 
     if (s_fullscreenChartScreen == nullptr)
@@ -591,27 +690,140 @@ static void openFullscreenChart(bool cpu)
         lv_obj_set_pos(back, 4, 4);
         lv_obj_add_event_cb(back, onFullscreenBack, LV_EVENT_CLICKED, nullptr);
 
+        // lv_obj_center центрує рамку рядка, а гліфи ui_20 сидять у її
+        // нижній частині (line_height 26, base_line 4) - у кнопці 28 px
+        // текст виглядає зсунутим униз. Тягнемо на всю ширину і центруємо
+        // сам текст, піднімаючи його на 2 px.
+        lv_obj_t* backLabel = lv_obj_get_child(back, 0);
+        lv_obj_set_width(backLabel, LV_PCT(100));
+        lv_obj_set_style_text_align(backLabel, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(backLabel, LV_ALIGN_CENTER, 0, -2);
+
         s_fullscreenChartTitle = makeLabel(s_fullscreenChartScreen,
                                            &lv_font_ui_20, COL_TEXT);
         lv_obj_set_width(s_fullscreenChartTitle, SCREEN_W - 124);
-        lv_obj_set_pos(s_fullscreenChartTitle, 124, 8);
+        lv_obj_set_pos(s_fullscreenChartTitle, 120, 6);
+        lv_label_set_long_mode(s_fullscreenChartTitle, LV_LABEL_LONG_CLIP);
 
+        // Шапка з цифрами: окремі кольорові фрагменти замінюють легенду.
+        s_fullscreenChartStats = makeLabel(s_fullscreenChartScreen,
+                                           &lv_font_ui_14, COL_TEXT);
+        lv_obj_set_width(s_fullscreenChartStats, SCREEN_W - 8);
+        lv_obj_set_pos(s_fullscreenChartStats, 4, 34);
+        lv_label_set_recolor(s_fullscreenChartStats, true);
+        lv_label_set_long_mode(s_fullscreenChartStats, LV_LABEL_LONG_CLIP);
+
+        // pad_right/pad_bottom = 1: lv_chart мапить точки на content_width,
+        // і без цього нижня лінія сітки (0 °C / 0%) та права межа ліній
+        // випадають на 1 px за віджет і обрізаються.
         s_fullscreenChart = lv_chart_create(s_fullscreenChartScreen);
-        lv_obj_set_pos(s_fullscreenChart, 8, 36);
-        lv_obj_set_size(s_fullscreenChart, SCREEN_W - 16, SCREEN_H - 44);
+        lv_obj_set_pos(s_fullscreenChart, CHART_X, CHART_Y);
+        lv_obj_set_size(s_fullscreenChart, CHART_W, CHART_H);
         lv_chart_set_type(s_fullscreenChart, LV_CHART_TYPE_LINE);
-        lv_chart_set_point_count(s_fullscreenChart, 80);
-        lv_chart_set_range(s_fullscreenChart, LV_CHART_AXIS_PRIMARY_Y, 30, 100);
-        lv_chart_set_div_line_count(s_fullscreenChart, 5, 8);
+        lv_chart_set_point_count(s_fullscreenChart,
+                                 AppSnapshot::TELEMETRY_HISTORY_LEN);
+        lv_chart_set_range(s_fullscreenChart, LV_CHART_AXIS_PRIMARY_Y, 0, 100);
+        // 6 горизонтальних ліній = 0, 20, 40, 60, 80, 100;
+        // 4 вертикальні = відліки -300с, -200с, -100с, 0с.
+        lv_chart_set_div_line_count(s_fullscreenChart, 6, 4);
+        lv_obj_set_style_pad_all(s_fullscreenChart, 0, 0);
+        lv_obj_set_style_pad_right(s_fullscreenChart, 1, 0);
+        lv_obj_set_style_pad_bottom(s_fullscreenChart, 1, 0);
         lv_obj_set_style_bg_color(s_fullscreenChart,
                                   lv_color_hex(COL_PANEL), 0);
         lv_obj_set_style_border_width(s_fullscreenChart, 0, 0);
+        // Колір сітки задаємо явно: line_opa тут не можна - вона
+        // успадковується серіями (LV_PART_ITEMS) і гасить криві.
+        lv_obj_set_style_line_color(s_fullscreenChart,
+                                    lv_color_hex(0x33404D), 0);
         lv_obj_set_style_line_width(s_fullscreenChart, 2, LV_PART_ITEMS);
+        // Тема LVGL малює кружок d=8 на кожній точці - на 300 точках це
+        // суцільна товста смуга. Лишаємо тільки лінію 2 px.
+        lv_obj_set_style_width(s_fullscreenChart, 0, LV_PART_INDICATOR);
+        lv_obj_set_style_height(s_fullscreenChart, 0, LV_PART_INDICATOR);
 
-        s_fullscreenChartSeries = lv_chart_add_series(
-            s_fullscreenChart, lv_color_hex(COL_TEMP_OK),
-            LV_CHART_AXIS_PRIMARY_Y);
+        // CPU - OrangeRed, GPU - DodgerBlue, RAM - MediumSeaGreen:
+        // ті самі кольори, що ColorSeries* на графіках ПК.
+        const uint32_t seriesColor[CHART_SERIES_MAX] = {
+            COL_SERIES_CPU, COL_SERIES_GPU, COL_SERIES_RAM
+        };
+        for (int i = 0; i < CHART_SERIES_MAX; i++)
+        {
+            s_fullscreenChartSeries[i] = lv_chart_add_series(
+                s_fullscreenChart, lv_color_hex(seriesColor[i]),
+                LV_CHART_AXIS_PRIMARY_Y);
+        }
+
+        // Маркер останньої точки і цифра біля неї: lv_chart не вміє
+        // підписувати окремі точки, тому це окремі об'єкти екрана.
+        for (int i = 0; i < CHART_SERIES_MAX; i++)
+        {
+            lv_obj_t* dot = lv_obj_create(s_fullscreenChartScreen);
+            lv_obj_remove_style_all(dot);
+            lv_obj_set_size(dot, 5, 5);
+            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_bg_color(dot, lv_color_hex(seriesColor[i]), 0);
+            lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+            lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
+            s_fullscreenChartDots[i] = dot;
+
+            lv_obj_t* value = makeLabel(s_fullscreenChartScreen,
+                                        &lv_font_ui_14, seriesColor[i]);
+            lv_obj_set_width(value, CHART_VAL_W);
+            lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_LEFT, 0);
+            lv_label_set_long_mode(value, LV_LABEL_LONG_CLIP);
+            lv_obj_add_flag(value, LV_OBJ_FLAG_HIDDEN);
+            s_fullscreenChartValues[i] = value;
+        }
+
+        // Підписи осі Y з одиницями, на рівні ліній сітки.
+        for (int i = 0; i < 6; i++)
+        {
+            lv_obj_t* label = makeLabel(s_fullscreenChartScreen,
+                                        &lv_font_ui_14, COL_TEXT_DIM);
+            lv_obj_set_width(label, CHART_X - 6);
+            lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_RIGHT, 0);
+            lv_obj_set_pos(label, 0,
+                           CHART_Y + (CHART_H - 1) * i / 5 - CHART_FONT_H / 2);
+            s_fullscreenChartYLabels[i] = label;
+        }
+
+        // Підписи осі X: вікно 300 замірів по ~1 с.
+        const char* xText[4] = { "-300с", "-200с", "-100с", "0с" };
+        for (int i = 0; i < 4; i++)
+        {
+            lv_obj_t* label = makeLabel(s_fullscreenChartScreen,
+                                        &lv_font_ui_14, COL_TEXT_DIM);
+            lv_obj_set_width(label, 44);
+            lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_pos(label,
+                           CHART_X + (CHART_W - 1) * i / 3 - 22,
+                           CHART_Y + CHART_H + 2);
+            lv_label_set_text(label, xText[i]);
+            s_fullscreenChartXLabels[i] = label;
+        }
     }
+
+    // Одиниці підписів осі Y залежать від типу графіка.
+    for (int i = 0; i < 6; i++)
+    {
+        char text[12];
+        if (kind == CHART_LOAD)
+        {
+            snprintf(text, sizeof(text), "%d%%", (5 - i) * 20);
+        }
+        else
+        {
+            snprintf(text, sizeof(text), "%d °C", (5 - i) * 20);
+        }
+        setLabelIfChanged(s_fullscreenChartYLabels[i], text);
+    }
+
+    setLabelIfChanged(s_fullscreenChartTitle,
+                      kind == CHART_LOAD
+                          ? "Навантаження CPU, GPU і RAM"
+                          : "Температура CPU і GPU");
 
     lv_scr_load(s_fullscreenChartScreen);
     refreshFullscreenChart();
@@ -620,51 +832,223 @@ static void openFullscreenChart(bool cpu)
 static void refreshFullscreenChart()
 {
     if (s_fullscreenChart == nullptr ||
-        s_fullscreenChartSeries == nullptr)
+        s_fullscreenChartSeries[0] == nullptr)
     {
         return;
     }
 
     g_state.snapshot(&s_snap);
     const TelemetryView& t = s_snap.tele;
-    char title[96];
-    int current = s_fullscreenChartCpu ? t.cpuTemp : t.gpuTemp;
-    int maximum = s_fullscreenChartCpu ? t.maxCpuTemp : t.maxGpuTemp;
+    char stats[160];
 
-    snprintf(title, sizeof(title), "%s: %d°C (Max %d°C)",
-             s_fullscreenChartCpu ? "CPU" : "GPU",
-             current > 0 ? current : 0,
-             maximum > 0 ? maximum : 0);
-    setLabelIfChanged(s_fullscreenChartTitle, title);
-
-    lv_chart_set_all_value(s_fullscreenChart,
-                           s_fullscreenChartSeries,
-                           LV_CHART_POINT_NONE);
-
-    uint8_t count = s_fullscreenChartCpu
-        ? s_snap.cpuTempHistoryCount
-        : s_snap.gpuTempHistoryCount;
-    if (count > 80)
+    for (int i = 0; i < CHART_SERIES_MAX; ++i)
     {
-        count = 80;
+        lv_chart_set_all_value(s_fullscreenChart,
+                               s_fullscreenChartSeries[i],
+                               LV_CHART_POINT_NONE);
     }
 
-    for (uint8_t i = 0; i < count; i++)
-    {
-        int value = s_fullscreenChartCpu
-            ? s_snap.cpuTempHistory[i]
-            : s_snap.gpuTempHistory[i];
+    const bool isLoad = (s_fullscreenChartKind == CHART_LOAD);
+    const int seriesCount = isLoad ? 3 : 2;
 
-        // Абсолютний індекс, а не set_next_value: інакше після
-        // set_all_value покажчик зсуву «пливе» і лінія зʼїжджає.
-        lv_chart_set_value_by_id(s_fullscreenChart,
-                                 s_fullscreenChartSeries,
-                                 i,
-                                 value > 0 ? value : LV_CHART_POINT_NONE);
+    uint16_t count = isLoad ? s_snap.loadHistoryCount
+                            : s_snap.cpuTempHistoryCount;
+    if (count > AppSnapshot::TELEMETRY_HISTORY_LEN)
+    {
+        count = AppSnapshot::TELEMETRY_HISTORY_LEN;
     }
-    lv_chart_set_x_start_point(s_fullscreenChart,
-                               s_fullscreenChartSeries,
-                               0);
+
+    // Як на ПК: найновіший замір притиснутий до правого краю,
+    // старіші зсуваються вліво, поки не заповниться все вікно.
+    uint16_t start = (uint16_t)(AppSnapshot::TELEMETRY_HISTORY_LEN - count);
+    for (uint16_t i = 0; i < count; i++)
+    {
+        uint16_t id = start + i;
+        if (isLoad)
+        {
+            lv_chart_set_value_by_id(s_fullscreenChart,
+                                     s_fullscreenChartSeries[0], id,
+                                     s_snap.cpuLoadHistory[i]);
+            lv_chart_set_value_by_id(s_fullscreenChart,
+                                     s_fullscreenChartSeries[1], id,
+                                     s_snap.gpuLoadHistory[i]);
+            lv_chart_set_value_by_id(s_fullscreenChart,
+                                     s_fullscreenChartSeries[2], id,
+                                     s_snap.ramLoadHistory[i]);
+        }
+        else
+        {
+            int cpu = s_snap.cpuTempHistory[i];
+            int gpu = s_snap.gpuTempHistory[i];
+
+            // Абсолютний індекс, а не set_next_value: інакше після
+            // set_all_value покажчик зсуву «пливе» і лінія зʼїжджає.
+            lv_chart_set_value_by_id(s_fullscreenChart,
+                                     s_fullscreenChartSeries[0],
+                                     id,
+                                     cpu > 0 ? cpu : LV_CHART_POINT_NONE);
+            lv_chart_set_value_by_id(s_fullscreenChart,
+                                     s_fullscreenChartSeries[1],
+                                     id,
+                                     gpu > 0 ? gpu : LV_CHART_POINT_NONE);
+        }
+    }
+
+    // Останній замір кожної серії - для маркера і цифри біля нього.
+    int last[CHART_SERIES_MAX] = { -1, -1, -1 };
+    if (count > 0)
+    {
+        if (isLoad)
+        {
+            last[0] = s_snap.cpuLoadHistory[count - 1];
+            last[1] = s_snap.gpuLoadHistory[count - 1];
+            last[2] = s_snap.ramLoadHistory[count - 1];
+        }
+        else
+        {
+            last[0] = s_snap.cpuTempHistory[count - 1];
+            last[1] = s_snap.gpuTempHistory[count - 1];
+        }
+    }
+
+    if (isLoad)
+    {
+        int cpuLoad = t.cpuLoad < 0 ? 0 : (t.cpuLoad > 100 ? 100 : t.cpuLoad);
+        int gpuLoad = t.gpuLoad < 0 ? 0 : (t.gpuLoad > 100 ? 100 : t.gpuLoad);
+        int ramLoad = t.ramPct < 0 ? 0 : (t.ramPct > 100 ? 100 : t.ramPct);
+
+        snprintf(stats, sizeof(stats),
+                 "#%06X CPU: %d%%#  #%06X •#  #%06X GPU: %d%%#  "
+                 "#%06X •#  #%06X RAM: %d%%#",
+                 (unsigned)COL_SERIES_CPU, cpuLoad,
+                 (unsigned)COL_TEXT_DIM,
+                 (unsigned)COL_SERIES_GPU, gpuLoad,
+                 (unsigned)COL_TEXT_DIM,
+                 (unsigned)COL_SERIES_RAM, ramLoad);
+    }
+    else
+    {
+        char cpuCur[16];
+        char cpuPeak[16];
+        char gpuCur[16];
+        char gpuPeak[16];
+        formatTemp(cpuCur, sizeof(cpuCur), t.cpuTemp, "N/A");
+        formatTemp(cpuPeak, sizeof(cpuPeak), t.maxCpuTemp, "Н/Д");
+        formatTemp(gpuCur, sizeof(gpuCur), t.gpuTemp, "N/A");
+        formatTemp(gpuPeak, sizeof(gpuPeak), t.maxGpuTemp, "Н/Д");
+
+        // Сама шапка служить легендою: колір тексту = колір лінії.
+        snprintf(stats, sizeof(stats),
+                 "#%06X CPU: %s (пік %s)#  #%06X •#  "
+                 "#%06X GPU: %s (пік %s)#",
+                 (unsigned)COL_SERIES_CPU, cpuCur, cpuPeak,
+                 (unsigned)COL_TEXT_DIM,
+                 (unsigned)COL_SERIES_GPU, gpuCur, gpuPeak);
+    }
+
+    setLabelIfChanged(s_fullscreenChartStats, stats);
+
+    // Маркер ставимо в саму точку, а підпис - у жолоб справа і з
+    // розсуванням по Y, коли значення серій близькі й цифри налізли б.
+    const int plotTop = CHART_Y;
+    const int plotBottom = CHART_Y + CHART_H - 1;
+    int labelY[CHART_SERIES_MAX];
+    int labelSeries[CHART_SERIES_MAX];
+    int labelCount = 0;
+
+    for (int i = 0; i < CHART_SERIES_MAX; ++i)
+    {
+        lv_obj_add_flag(s_fullscreenChartDots[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(s_fullscreenChartValues[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    for (int s = 0; s < seriesCount; ++s)
+    {
+        int value = last[s];
+        if (value < 0 || (!isLoad && value <= 0))
+        {
+            continue;  // даних немає або датчик недоступний - точки немає
+        }
+
+        int clamped = value > 100 ? 100 : value;
+        int y = plotBottom - (plotBottom - plotTop) * clamped / 100;
+
+        lv_obj_clear_flag(s_fullscreenChartDots[s], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(s_fullscreenChartDots[s],
+                       CHART_X + CHART_W - 3, y - 2);
+
+        char text[12];
+        if (isLoad)
+        {
+            snprintf(text, sizeof(text), "%d%%", clamped);
+        }
+        else
+        {
+            // Позицію затискаємо до 0..100, а число показуємо справжнє.
+            snprintf(text, sizeof(text), "%d°", value);
+        }
+        setLabelIfChanged(s_fullscreenChartValues[s], text);
+        lv_obj_clear_flag(s_fullscreenChartValues[s], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_pos(s_fullscreenChartValues[s],
+                       CHART_VAL_X, y - CHART_FONT_H / 2);
+
+        labelY[labelCount] = y;
+        labelSeries[labelCount] = s;
+        labelCount++;
+    }
+
+    // Сортування за Y (n <= 3), потім мінімальний проміжок у рядок шрифту.
+    for (int i = 1; i < labelCount; i++)
+    {
+        int keyY = labelY[i];
+        int keyS = labelSeries[i];
+        int j = i - 1;
+        while (j >= 0 && labelY[j] > keyY)
+        {
+            labelY[j + 1] = labelY[j];
+            labelSeries[j + 1] = labelSeries[j];
+            j--;
+        }
+        labelY[j + 1] = keyY;
+        labelSeries[j + 1] = keyS;
+    }
+    const int minGap = CHART_FONT_H + 1;
+    for (int i = 1; i < labelCount; i++)
+    {
+        if (labelY[i] < labelY[i - 1] + minGap)
+        {
+            labelY[i] = labelY[i - 1] + minGap;
+        }
+    }
+    if (labelCount > 0 && labelY[labelCount - 1] > plotBottom)
+    {
+        int shift = labelY[labelCount - 1] - plotBottom;
+        for (int i = 0; i < labelCount; i++)
+        {
+            labelY[i] -= shift;
+        }
+    }
+    if (labelCount > 0 && labelY[0] < plotTop)
+    {
+        int shift = plotTop - labelY[0];
+        for (int i = 0; i < labelCount; i++)
+        {
+            labelY[i] += shift;
+        }
+    }
+
+    for (int i = 0; i < labelCount; i++)
+    {
+        lv_obj_set_y(s_fullscreenChartValues[labelSeries[i]],
+                     labelY[i] - CHART_FONT_H / 2);
+    }
+
+    for (int i = 0; i < CHART_SERIES_MAX; ++i)
+    {
+        lv_chart_set_x_start_point(s_fullscreenChart,
+                                   s_fullscreenChartSeries[i],
+                                   0);
+    }
     lv_chart_refresh(s_fullscreenChart);
 }
 
@@ -942,13 +1326,13 @@ static void refreshTests()
         {
             if (i == 3)
             {
-                selected = strstr(status, "CPU") != nullptr &&
-                           strstr(status, "GPU") != nullptr &&
-                           strstr(status, "RAM") != nullptr;
+                selected = stressHasTarget(status, "CPU") &&
+                           stressHasTarget(status, "GPU") &&
+                           stressHasTarget(status, "RAM");
             }
             else if (i < 3)
             {
-                selected = strstr(status, targets[i]) != nullptr;
+                selected = stressHasTarget(status, targets[i]);
             }
         }
 
@@ -996,6 +1380,10 @@ static void refreshSession()
     snprintf(text, sizeof(text), "Середня CPU: %.1f%%",
              (double)t.avgCpuLoad);
     setLabelIfChanged(s_sessionAvgCpu, text);
+
+    snprintf(text, sizeof(text), "Середня GPU: %.1f%%",
+             (double)t.avgGpuLoad);
+    setLabelIfChanged(s_sessionAvgGpu, text);
 }
 
 // ---------- LVGL ----------
