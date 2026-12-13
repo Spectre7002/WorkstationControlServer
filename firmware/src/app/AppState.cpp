@@ -6,7 +6,9 @@
 
 #include "AppSerial.hpp"
 
-static constexpr uint32_t PC_OFFLINE_MS = 3000;
+// 3.5 с: ПК опитує датчики нерівномірно, і 3 с інколи вибивали PC OFFLINE
+// на один пропущений пакет.
+static constexpr uint32_t PC_OFFLINE_MS = 3500;
 static constexpr uint16_t TELEMETRY_HISTORY_LEN = 300;
 
 // ПК надсилає "tele" і "stress" окремими пакетами, а на вкладці "all" -

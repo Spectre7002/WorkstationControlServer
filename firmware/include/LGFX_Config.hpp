@@ -42,6 +42,15 @@ static constexpr int LGFX_PIN_TOUCH_INT  = 47;
 // Орієнтація: 1 -> 480x320 (альбомна)
 static constexpr uint8_t LGFX_ROTATION = 1;
 
+// У LovyanGFX немає cfg.thresh для XPT2046 (ITouch::config_t має лише
+// freq/x_min/x_max/y_min/y_max/pin_*), а getTouchRaw() не фільтрує силу
+// натискання - при відриві пальця він віддає «фантомну» координату в кут
+// (напр. x=479 y=30), і LVGL скасовує LV_EVENT_CLICKED. Тому відсів робимо
+// самі: серія з 5 відліків приймається лише якщо її розкид по x і y не
+// більший за цей допуск (сирі одиниці 0..4095; справжній палець дає одиниці,
+// відрив - сотні й тисячі).
+static constexpr int32_t LGFX_TOUCH_MAX_SPREAD = 150;
+
 class LGFX : public lgfx::LGFX_Device
 {
     lgfx::Panel_ILI9488 _panel;

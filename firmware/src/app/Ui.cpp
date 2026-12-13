@@ -1485,6 +1485,9 @@ static void initLvgl()
     lv_indev_drv_init(&s_indevDrv);
     s_indevDrv.type = LV_INDEV_TYPE_POINTER;
     s_indevDrv.read_cb = touchRead;
+    // Поріг скролу замість 10 px: на резистивному тачі тремтіння пальця
+    // перевищує 10 px, і LVGL скасовував LV_EVENT_CLICKED, вважаючи натиск свайпом.
+    s_indevDrv.scroll_limit = 24;
     lv_indev_t* indev = lv_indev_drv_register(&s_indevDrv);
 
     // Курсор не потрібен: тач безпосередній.

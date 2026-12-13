@@ -10,7 +10,7 @@
 | [`boards/esp32-s3-devkitc-1-n16r8.json`](boards/esp32-s3-devkitc-1-n16r8.json) | board: 16 MB QIO flash, 8 MB OPI PSRAM (штатний board описує N8 без PSRAM) |
 | [`include/lv_conf.h`](include/lv_conf.h) | конфіг LVGL 8.3: пул 192 KB у PSRAM, власні шрифти |
 | [`include/LGFX_Config.hpp`](include/LGFX_Config.hpp) | ILI9488 на SPI2_HOST, XPT2046 на SPI3_HOST |
-| [`include/AppSerial.hpp`](include/AppSerial.hpp) | `ProtoSerial` (USB CDC `Serial` + UART0 `Serial0`), потокобезпечні логи |
+| [`include/AppSerial.hpp`](include/AppSerial.hpp) | `ProtoSerial` (TinyUSB CDC `USBSerial` + UART0 `Serial`), потокобезпечні логи |
 | [`include/TouchCalibration.hpp`](include/TouchCalibration.hpp) | афінне перетворення тача, NVS `touchcal/cal`, порог 25 px |
 | [`include/AppState.hpp`](include/AppState.hpp) | спільний стан під мʼютексом (знімок для UI) |
 | [`include/SerialLink.hpp`](include/SerialLink.hpp) | протокол: задача rx (ядро 0) і tx з троттлінгом (ядро 1) |
@@ -47,10 +47,10 @@ npx lv_font_conv --font verdana.ttf -r "0x20-0x7F,0x400-0x4FF,0x2013-0x2014,0x20
 
 ## Архітектура прошивки
 
-- Ядро 0: `proto_rx` читає `Serial` (вбудований USB CDC) і `Serial0` (UART0),
-  збирає рядки по `\n` (ліміт 2048 байт), розбирає ArduinoJson і пише в
-  `AppState` під мʼютексом. Відповіді йдуть в обидва порти одночасно, тому
-  плата працює і з прямим USB-кабелем, і через CH340.
+- Ядро 0: `proto_rx` читає `USBSerial` (TinyUSB CDC на USB-OTG) і `Serial`
+  (UART0/CH340, 921600 бод), збирає рядки по `\n` (ліміт 2048 байт), розбирає
+  ArduinoJson і пише в `AppState` під мʼютексом. Відповіді йдуть в обидва порти
+  одночасно, тому плата працює і з прямим USB-кабелем, і через CH340.
 - Ядро 1: `proto_tx` відправляє команди з черги; гучність троттлиться до 50 мс
   і зберігає лише останнє значення. `ui` крутить `lv_timer_handler` кожні 5 мс.
 - Arduino `loop()` лишається службовим: моніторинг памʼяті раз на 10 с.

@@ -59,6 +59,10 @@ public:
 #if ARDUINO_USB_CDC_ON_BOOT
         // Вбудований USB CDC. Швидкість для USB ігнорується, але
         // залишаємо 921600 для сумісності з налаштуваннями ПК.
+        // HWCDC::begin() створює чергу на 256 байт, якщо розмір не задано
+        // заздалегідь (HWCDC.cpp), тому ставимо більший до begin():
+        // tele + net разом не вміщуються у 256 байт, і зайве ISR відкидає.
+        PROTO_USB_SERIAL.setRxBufferSize(2048);
         PROTO_USB_SERIAL.begin(PROTO_BAUD);
         PROTO_USB_SERIAL.setTxTimeoutMs(100);
 #endif
